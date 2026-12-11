@@ -333,6 +333,7 @@ async function startBot() {
       logger: pino({ level: 'silent' }),
       auth: state,
       printQRInTerminal: false,
+      markOnlineOnConnect: false,
       browser: ['Ubuntu', 'Chrome', '20.0.04']
     });
 
@@ -354,6 +355,11 @@ async function startBot() {
       if (connection === 'open') {
         latestQrDataUrl = null;
         io.emit('qr-code', null);
+        try {
+          await sock.sendPresenceUpdate('unavailable');
+        } catch (err) {
+          console.error('Presence update error:', err);
+        }
         setStatus('connected', 'WhatsApp device linked and active.');
       }
 
