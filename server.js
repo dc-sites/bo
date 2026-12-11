@@ -1,295 +1,458 @@
-const express = require('express');
-const http = require('http');
+const fs = require('fs');
 const path = require('path');
+const http = require('http');
+const express = require('express');
 const { Server } = require('socket.io');
-const {
-    default: makeWASocket,
-    useMultiFileAuthState,
-    downloadMediaMessage,
-    delay
-} = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const QRCode = require('qrcode');
+const { Boom } = require('@hapi/boom');
+const baileys = require('@whiskeysockets/baileys');
+
+const makeWASocket = baileys.default || baileys.makeWASocket;
+const {
+  useMultiFileAuthState,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  downloadContentFromMessage,
+  delay
+} = baileys;
 
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server);
 
-// Root එකේ තියෙන index.html serve කිරීම
+const PORT = process.env.PORT || 3000;
+const SESSION_DIR = path.join(__dirname, 'sessions');
+const PREFIX = '.';
+const MAX_CACHE_SIZE = 500;
+
+app.use(express.json());
+
 app.get('/', (req, res) => {
-    res.sendFile(path.join(__dirname, 'index.html'));
+  res.sendFile(path.join(__dirname, 'index.html'));
 });
 
-const activeBots = new Map();
+let sock = null;
+let botStatus = 'disconnected';
+let latestQrDataUrl = null;
+let isStarting = false;
+let welcomeEnabled = true;
+
+// In-memory message cache for Anti-Delete (resets on restart/spin-down)
 const messageCache = new Map();
 
-const customReplies = {
-    'price': 'Package විස්තර සඳහා Hexa WhatsApp Bot dashboard එක පරීක්ෂා කරන්න.',
-    'hello': 'ආයුබෝවන්! මම Hexa WhatsApp Bot. Commands බැලීමට .menu type කරන්න.',
-    'info': 'Hexa WhatsApp Bot — Welcome/Goodbye, Group Controls, Anti-Delete, QR & Sticker.'
-};
+function cacheMessage(msg) {
+  if (!msg?.key?.id || !msg?.message) return;
+  if (messageCache.size >= MAX_CACHE_SIZE) {
+    const oldestKey = messageCache.keys().next().value;
+    messageCache.delete(oldestKey);
+  }
+  messageCache.set(msg.key.id, msg);
+}
+
+function setStatus(nextStatus, detail = '') {
+  botStatus = nextStatus;
+  io.emit('bot-status', {
+    status: botStatus,
+    detail,
+    hasQr: Boolean(latestQrDataUrl)
+  });
+}
+
+async function waitForSocketOpen(timeoutMs = 12000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (sock && sock.ws && sock.ws.readyState === 1) {
+      return true;
+    }
+    await delay(250);
+  }
+  return false;
+}
+
+async function requestPairingSafe(rawNumber, retries = 3) {
+  const cleanNumber = String(rawNumber || '').replace(/\D/g, '');
+  if (!cleanNumber) {
+    throw new Error('Please enter a valid phone number with country code (e.g. 94774075773).');
+  }
+
+  for (let attempt = 1; attempt <= retries; attempt++) {
+    try {
+      if (!sock) {
+        await startBot();
+      }
+      const ready = await waitForSocketOpen(12000);
+      if (!ready || !sock || typeof sock.requestPairingCode !== 'function') {
+        throw new Error('WhatsApp socket is not ready yet.');
+      }
+
+      await delay(1500);
+      const code = await sock.requestPairingCode(cleanNumber);
+      return code;
+    } catch (err) {
+      const statusCode = err?.output?.statusCode || err?.data?.statusCode;
+      const msgText = String(err?.message || '').toLowerCase();
+      const isClosed428 = statusCode === 428 || msgText.includes('connection closed');
+
+      console.error(`Pairing attempt ${attempt}/${retries} failed:`, err?.message || err);
+
+      if (attempt === retries) {
+        throw err;
+      }
+
+      if (isClosed428) {
+        setStatus('connecting', 'Connection closed during pairing (428). Retrying...');
+        await delay(2000 * attempt);
+      } else {
+        await delay(1000);
+      }
+    }
+  }
+}
+
+async function resetSession() {
+  if (sock) {
+    try {
+      sock.ev.removeAllListeners();
+      sock.end(undefined);
+    } catch (_) {}
+    sock = null;
+  }
+  latestQrDataUrl = null;
+  if (fs.existsSync(SESSION_DIR)) {
+    fs.rmSync(SESSION_DIR, { recursive: true, force: true });
+  }
+  setStatus('disconnected', 'Session cleared. Starting fresh connection...');
+  await startBot();
+}
 
 function extractText(message) {
-    if (!message) return '';
-    return (
-        message.conversation ||
-        message.extendedTextMessage?.text ||
-        message.imageMessage?.caption ||
-        message.videoMessage?.caption ||
-        ''
-    ).trim();
+  if (!message) return '';
+  return (
+    message.conversation ||
+    message.extendedTextMessage?.text ||
+    message.imageMessage?.caption ||
+    message.videoMessage?.caption ||
+    ''
+  ).trim();
 }
 
-function isViewOnceMessage(message) {
-    if (!message) return false;
-    return Boolean(
-        message.viewOnceMessage ||
-        message.viewOnceMessageV2 ||
-        message.viewOnceMessageV2Extension ||
-        message.imageMessage?.viewOnce ||
-        message.videoMessage?.viewOnce ||
-        message.audioMessage?.viewOnce
+async function mediaToBuffer(mediaObj, mediaType) {
+  const stream = await downloadContentFromMessage(mediaObj, mediaType);
+  const chunks = [];
+  for await (const chunk of stream) {
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+async function handleCommand(msg, text) {
+  const chatId = msg.key.remoteJid;
+  const isGroup = chatId.endsWith('@g.us');
+  const rawArgs = text.slice(PREFIX.length).trim().split(/\s+/);
+  const cmd = (rawArgs.shift() || '').toLowerCase();
+  const argText = rawArgs.join(' ').trim();
+
+  if (cmd === 'menu' || cmd === 'help') {
+    const menuText = [
+      '*HEXA WHATSAPP BOT — COMMAND MENU*',
+      '',
+      `• *${PREFIX}menu* — Show this command list`,
+      `• *${PREFIX}ping* — Check bot response & uptime`,
+      `• *${PREFIX}qr <text or url>* — Generate a QR code image`,
+      `• *${PREFIX}s* — Convert quoted/captioned image to sticker`,
+      `• *${PREFIX}tagall [message]* — Mention all group members`,
+      `• *${PREFIX}mute* — Allow only admins to send messages (Group)`,
+      `• *${PREFIX}unmute* — Allow all members to send messages (Group)`,
+      `• *${PREFIX}welcome on|off* — Toggle welcome/goodbye messages`,
+      '',
+      '_Anti-Delete is active for cached non-view-once messages._'
+    ].join('\n');
+    await sock.sendMessage(chatId, { text: menuText }, { quoted: msg });
+    return;
+  }
+
+  if (cmd === 'ping') {
+    const start = Date.now();
+    await sock.sendMessage(chatId, { text: 'Pong!' }, { quoted: msg });
+    const latency = Date.now() - start;
+    await sock.sendMessage(chatId, { text: `Latency: *${latency} ms*` });
+    return;
+  }
+
+  if (cmd === 'qr') {
+    const payload = argText || 'https://hexa.example.com';
+    const qrBuffer = await QRCode.toBuffer(payload, { width: 512, margin: 2 });
+    await sock.sendMessage(
+      chatId,
+      {
+        image: qrBuffer,
+        caption: `QR Code generated for:\n${payload}`
+      },
+      { quoted: msg }
     );
+    return;
+  }
+
+  if (cmd === 's' || cmd === 'sticker') {
+    const quotedImg = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage?.imageMessage;
+    const directImg = msg.message?.imageMessage;
+    const targetImg = quotedImg || directImg;
+
+    if (!targetImg) {
+      await sock.sendMessage(
+        chatId,
+        { text: `Reply to an image or send an image with caption *${PREFIX}s*.` },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    const imgBuffer = await mediaToBuffer(targetImg, 'image');
+    await sock.sendMessage(chatId, { sticker: imgBuffer }, { quoted: msg });
+    return;
+  }
+
+  if (!isGroup) {
+    if (['tagall', 'mute', 'unmute', 'welcome'].includes(cmd)) {
+      await sock.sendMessage(chatId, { text: 'This command can only be used in a group.' }, { quoted: msg });
+    }
+    return;
+  }
+
+  if (cmd === 'tagall') {
+    const metadata = await sock.groupMetadata(chatId);
+    const mentions = metadata.participants.map((p) => p.id);
+    const header = argText ? `${argText}\n\n` : '*Group Mention:*\n';
+    const list = mentions.map((jid) => `@${jid.split('@')[0]}`).join(' ');
+    await sock.sendMessage(chatId, { text: `${header}${list}`, mentions }, { quoted: msg });
+    return;
+  }
+
+  if (cmd === 'mute') {
+    await sock.groupSettingUpdate(chatId, 'announcement');
+    await sock.sendMessage(chatId, { text: 'Group muted. Only admins can send messages now.' });
+    return;
+  }
+
+  if (cmd === 'unmute') {
+    await sock.groupSettingUpdate(chatId, 'not_announcement');
+    await sock.sendMessage(chatId, { text: 'Group unmuted. All members can send messages now.' });
+    return;
+  }
+
+  if (cmd === 'welcome') {
+    const mode = argText.toLowerCase();
+    if (mode === 'on') {
+      welcomeEnabled = true;
+      await sock.sendMessage(chatId, { text: 'Welcome and goodbye messages are now *ON*.' });
+    } else if (mode === 'off') {
+      welcomeEnabled = false;
+      await sock.sendMessage(chatId, { text: 'Welcome and goodbye messages are now *OFF*.' });
+    } else {
+      await sock.sendMessage(
+        chatId,
+        { text: `Usage: *${PREFIX}welcome on* or *${PREFIX}welcome off*` },
+        { quoted: msg }
+      );
+    }
+  }
 }
 
-function cacheMessage(msg) {
-    if (!msg || !msg.key || !msg.key.id || !msg.message) return;
-    if (isViewOnceMessage(msg.message)) return;
+async function handleAntiDelete(msg) {
+  const protocolMsg = msg.message?.protocolMessage;
+  if (!protocolMsg || protocolMsg.type !== 0) return; // 0 = REVOKE
 
-    messageCache.set(msg.key.id, {
-        key: msg.key,
-        message: msg.message,
-        savedAt: Date.now()
+  const revokedId = protocolMsg.key?.id;
+  if (!revokedId) return;
+
+  const original = messageCache.get(revokedId);
+  if (!original || !original.message) return;
+
+  const chatId = original.key.remoteJid;
+  const senderJid = original.key.participant || original.key.remoteJid;
+  const senderTag = `@${String(senderJid).split('@')[0]}`;
+  const bodyText = extractText(original.message);
+
+  if (bodyText) {
+    await sock.sendMessage(chatId, {
+      text: `*Anti-Delete Alert*\nFrom: ${senderTag}\nDeleted message:\n${bodyText}`,
+      mentions: [senderJid]
+    });
+    return;
+  }
+
+  if (original.message.imageMessage) {
+    const buf = await mediaToBuffer(original.message.imageMessage, 'image');
+    await sock.sendMessage(chatId, {
+      image: buf,
+      caption: `*Anti-Delete Alert*\nImage deleted by ${senderTag}`,
+      mentions: [senderJid]
+    });
+  }
+}
+
+async function startBot() {
+  if (isStarting) return;
+  isStarting = true;
+
+  try {
+    if (!fs.existsSync(SESSION_DIR)) {
+      fs.mkdirSync(SESSION_DIR, { recursive: true });
+    }
+
+    const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
+    const { version } = await fetchLatestBaileysVersion();
+
+    setStatus('connecting', 'Initializing WhatsApp socket...');
+
+    sock = makeWASocket({
+      version,
+      logger: pino({ level: 'silent' }),
+      auth: state,
+      printQRInTerminal: false,
+      browser: ['Ubuntu', 'Chrome', '20.0.04']
     });
 
-    if (messageCache.size > 2000) {
-        const oldestKey = messageCache.keys().next().value;
-        messageCache.delete(oldestKey);
-    }
+    sock.ev.on('creds.update', saveCreds);
+
+    sock.ev.on('connection.update', async (update) => {
+      const { connection, lastDisconnect, qr } = update;
+
+      if (qr) {
+        latestQrDataUrl = await QRCode.toDataURL(qr, { width: 280, margin: 2 });
+        setStatus('qr', 'Scan the QR code with WhatsApp Linked Devices.');
+        io.emit('qr-code', latestQrDataUrl);
+      }
+
+      if (connection === 'connecting') {
+        setStatus('connecting', 'Connecting to WhatsApp...');
+      }
+
+      if (connection === 'open') {
+        latestQrDataUrl = null;
+        io.emit('qr-code', null);
+        setStatus('connected', 'WhatsApp device linked and active.');
+      }
+
+      if (connection === 'close') {
+        const err = lastDisconnect?.error;
+        const statusCode =
+          err instanceof Boom ? err.output?.statusCode : err?.output?.statusCode;
+        const loggedOut = statusCode === DisconnectReason.loggedOut;
+
+        if (loggedOut) {
+          latestQrDataUrl = null;
+          setStatus('logged_out', 'Session logged out. Reset session or scan QR again.');
+          return;
+        }
+
+        setStatus('reconnecting', `Disconnected (${statusCode || 'unknown'}). Reconnecting...`);
+        await delay(2000);
+        isStarting = false;
+        startBot().catch((e) => console.error('Reconnect error:', e));
+      }
+    });
+
+    sock.ev.on('group-participants.update', async (event) => {
+      if (!welcomeEnabled || !event?.id || !event?.participants?.length) return;
+      try {
+        const mentions = event.participants;
+        const tags = mentions.map((jid) => `@${jid.split('@')[0]}`).join(', ');
+        if (event.action === 'add') {
+          await sock.sendMessage(event.id, {
+            text: `Welcome to the group, ${tags}!`,
+            mentions
+          });
+        } else if (event.action === 'remove') {
+          await sock.sendMessage(event.id, {
+            text: `Goodbye, ${tags}.`,
+            mentions
+          });
+        }
+      } catch (err) {
+        console.error('Group participant update error:', err);
+      }
+    });
+
+    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      if (type !== 'notify') return;
+      for (const msg of messages || []) {
+        try {
+          if (!msg?.message || msg.key?.fromMe) continue;
+
+          if (msg.message.protocolMessage) {
+            await handleAntiDelete(msg);
+            continue;
+          }
+
+          cacheMessage(msg);
+
+          const text = extractText(msg.message);
+          if (text.startsWith(PREFIX)) {
+            await handleCommand(msg, text);
+          }
+        } catch (err) {
+          console.error('Message handler error:', err);
+        }
+      }
+    });
+  } catch (err) {
+    console.error('Hexa Bot error:', err);
+    setStatus('error', err?.message || 'Failed to start bot.');
+  } finally {
+    isStarting = false;
+  }
 }
 
 io.on('connection', (socket) => {
-    socket.on('request-pairing', async (phoneNumber) => {
-        try {
-            const cleanNumber = String(phoneNumber || '').replace(/[^0-9]/g, '');
-            if (cleanNumber.length < 8) {
-                socket.emit('error-msg', 'නිවැරදි WhatsApp අංකයක් ඇතුළත් කරන්න (උදා: 94771234567).');
-                return;
-            }
+  socket.emit('bot-status', {
+    status: botStatus,
+    detail: '',
+    hasQr: Boolean(latestQrDataUrl)
+  });
 
-            const sessionPath = `./sessions/${cleanNumber}`;
-            const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
+  if (latestQrDataUrl) {
+    socket.emit('qr-code', latestQrDataUrl);
+  }
 
-            const sock = makeWASocket({
-                auth: state,
-                printQRInTerminal: false,
-                logger: pino({ level: 'silent' }),
-                browser: ['Ubuntu', 'Chrome', '20.0.04']
-            });
+  socket.on('request-pairing', async (payload) => {
+    try {
+      const phone = typeof payload === 'string' ? payload : payload?.phone;
+      setStatus('connecting', 'Requesting pairing code...');
+      const code = await requestPairingSafe(phone, 3);
+      socket.emit('pairing-code', { code });
+      setStatus('connecting', 'Enter the pairing code in WhatsApp Linked Devices.');
+    } catch (err) {
+      console.error('Hexa Bot pairing error:', err);
+      setStatus('error', err?.message || 'Could not generate pairing code.');
+      socket.emit('pairing-error', {
+        message: err?.message || 'Could not generate pairing code.'
+      });
+    }
+  });
 
-            sock.ev.on('creds.update', saveCreds);
-
-            if (!sock.authState.creds.registered) {
-                await delay(1500);
-                const code = await sock.requestPairingCode(cleanNumber);
-                socket.emit('pairing-code', code);
-            }
-
-            sock.ev.on('connection.update', (update) => {
-                if (update.connection === 'open') {
-                    activeBots.set(cleanNumber, sock);
-                    socket.emit('bot-connected', 'Hexa WhatsApp Bot සාර්ථකව සම්බන්ධ විය!');
-                }
-            });
-
-            sock.ev.on('group-participants.update', async (event) => {
-                try {
-                    const { id: groupJid, participants, action } = event;
-                    if (!groupJid || !Array.isArray(participants) || participants.length === 0) return;
-
-                    const groupMetadata = await sock.groupMetadata(groupJid);
-                    const groupName = groupMetadata.subject || 'Group';
-
-                    for (const participant of participants) {
-                        const userTag = `@${participant.split('@')[0]}`;
-                        if (action === 'add') {
-                            await sock.sendMessage(groupJid, {
-                                text: `ආයුබෝවන් ${userTag}! *${groupName}* group එකට සාදරයෙන් පිළිගනිමු.`,
-                                mentions: [participant]
-                            });
-                        } else if (action === 'remove' || action === 'leave') {
-                            await sock.sendMessage(groupJid, {
-                                text: `${userTag} *${groupName}* group එකෙන් ඉවත් විය. සුබ ගමන්!`,
-                                mentions: [participant]
-                            });
-                        }
-                    }
-                } catch (err) {
-                    console.error('Group participant update error:', err);
-                }
-            });
-
-            sock.ev.on('messages.upsert', async ({ messages }) => {
-                try {
-                    const msg = messages[0];
-                    if (!msg || !msg.message) return;
-
-                    if (msg.key.remoteJid === 'status@broadcast' && !msg.key.fromMe) {
-                        await sock.readMessages([msg.key]);
-                        return;
-                    }
-
-                    const protocolMsg = msg.message.protocolMessage;
-                    if (protocolMsg && protocolMsg.type === 0 && protocolMsg.key?.id) {
-                        const cached = messageCache.get(protocolMsg.key.id);
-                        if (cached) {
-                            const chatJid = cached.key.remoteJid;
-                            const senderJid = cached.key.participant || cached.key.remoteJid;
-                            const senderTag = `@${String(senderJid).split('@')[0]}`;
-                            const recoveredText = extractText(cached.message);
-
-                            await sock.sendMessage(chatJid, {
-                                text: `*HEXA ANTI-DELETE*\nSender: ${senderTag}\nMessage: ${recoveredText || '[Media message]'}`,
-                                mentions: [senderJid]
-                            });
-
-                            if (cached.message.imageMessage) {
-                                const imgBuf = await downloadMediaMessage(
-                                    cached,
-                                    'buffer',
-                                    {},
-                                    { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage }
-                                );
-                                await sock.sendMessage(chatJid, {
-                                    image: imgBuf,
-                                    caption: `Recovered image from ${senderTag}`,
-                                    mentions: [senderJid]
-                                });
-                            } else if (cached.message.videoMessage) {
-                                const vidBuf = await downloadMediaMessage(
-                                    cached,
-                                    'buffer',
-                                    {},
-                                    { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage }
-                                );
-                                await sock.sendMessage(chatJid, {
-                                    video: vidBuf,
-                                    caption: `Recovered video from ${senderTag}`,
-                                    mentions: [senderJid]
-                                });
-                            }
-                        }
-                        return;
-                    }
-
-                    cacheMessage(msg);
-                    if (msg.key.fromMe) return;
-
-                    const sender = msg.key.remoteJid;
-                    const isGroup = sender.endsWith('@g.us');
-                    const text = extractText(msg.message);
-                    const lowerText = text.toLowerCase();
-
-                    if (lowerText === '.menu') {
-                        await sock.sendMessage(sender, {
-                            text: [
-                                '*HEXA WHATSAPP BOT MENU*',
-                                '• *.menu* - Commands ලැයිස්තුව',
-                                '• *.ping* - Bot response speed',
-                                '• *.qr <text/url>* - QR code image',
-                                '• *.s* - Photo caption ලෙස දමා Sticker',
-                                '• *.mute* / *.unmute* / *.tagall <text>* / *.kick*',
-                                '• Auto: Welcome/Goodbye, Anti-Delete, Auto-Status'
-                            ].join('\n')
-                        });
-                        return;
-                    }
-
-                    if (lowerText === '.ping') {
-                        const start = Date.now();
-                        await sock.sendMessage(sender, { text: `Pong! Speed: ${Date.now() - start}ms` });
-                        return;
-                    }
-
-                    if (lowerText.startsWith('.qr ')) {
-                        const content = text.slice(4).trim();
-                        if (!content) {
-                            await sock.sendMessage(sender, { text: 'භාවිතය: .qr https://example.com' }, { quoted: msg });
-                            return;
-                        }
-                        const qrBuffer = await QRCode.toBuffer(content, { width: 512 });
-                        await sock.sendMessage(sender, { image: qrBuffer, caption: `QR Code: ${content}` }, { quoted: msg });
-                        return;
-                    }
-
-                    if (lowerText === '.s' && msg.message.imageMessage) {
-                        const imgBuffer = await downloadMediaMessage(
-                            msg,
-                            'buffer',
-                            {},
-                            { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage }
-                        );
-                        await sock.sendMessage(sender, { sticker: imgBuffer }, { quoted: msg });
-                        return;
-                    }
-
-                    if (isGroup) {
-                        if (lowerText === '.mute') {
-                            await sock.groupSettingUpdate(sender, 'announcement');
-                            await sock.sendMessage(sender, { text: 'Group muted.' });
-                            return;
-                        }
-
-                        if (lowerText === '.unmute') {
-                            await sock.groupSettingUpdate(sender, 'not_announcement');
-                            await sock.sendMessage(sender, { text: 'Group unmuted.' });
-                            return;
-                        }
-
-                        if (lowerText === '.tagall' || lowerText.startsWith('.tagall ')) {
-                            const extraNote = text.slice(7).trim();
-                            const metadata = await sock.groupMetadata(sender);
-                            const mentions = metadata.participants.map((p) => p.id);
-                            const listText = mentions.map((id) => `@${id.split('@')[0]}`).join(' ');
-                            await sock.sendMessage(sender, {
-                                text: `*TAG ALL*\n${extraNote ? extraNote + '\n\n' : ''}${listText}`,
-                                mentions
-                            });
-                            return;
-                        }
-
-                        if (lowerText === '.kick') {
-                            const quotedParticipant = msg.message?.extendedTextMessage?.contextInfo?.participant;
-                            const mentioned = msg.message?.extendedTextMessage?.contextInfo?.mentionedJid || [];
-                            const targetUser = quotedParticipant || mentioned[0];
-                            if (!targetUser) {
-                                await sock.sendMessage(sender, { text: 'Remove කිරීමට member ගේ message එකකට reply කර .kick type කරන්න.' }, { quoted: msg });
-                                return;
-                            }
-                            await sock.groupParticipantsUpdate(sender, [targetUser], 'remove');
-                            await sock.sendMessage(sender, {
-                                text: `@${targetUser.split('@')[0]} group එකෙන් ඉවත් කරන ලදී.`,
-                                mentions: [targetUser]
-                            });
-                            return;
-                        }
-                    }
-
-                    if (customReplies[lowerText]) {
-                        await sock.sendMessage(sender, { text: customReplies[lowerText] }, { quoted: msg });
-                    }
-                } catch (err) {
-                    console.error('Message handler error:', err);
-                }
-            });
-        } catch (err) {
-            console.error('Hexa Bot error:', err);
-            socket.emit('error-msg', 'දෝෂයක් ඇති විය. නැවත උත්සාහ කරන්න.');
-        }
-    });
+  socket.on('reset-session', async () => {
+    try {
+      await resetSession();
+      socket.emit('session-reset', { ok: true });
+    } catch (err) {
+      socket.emit('pairing-error', {
+        message: err?.message || 'Failed to reset session.'
+      });
+    }
+  });
 });
 
-const PORT = process.env.PORT || 3000;
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled Rejection:', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught Exception:', err);
+});
+
 server.listen(PORT, () => {
-    console.log(`Hexa WhatsApp Bot running on port ${PORT}`);
+  console.log(`Hexa WhatsApp Bot running on port ${PORT}`);
+  startBot().catch((err) => console.error('Initial startBot error:', err));
 });
