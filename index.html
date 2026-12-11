@@ -1,300 +1,315 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Hexa WhatsApp Bot — Cloud Automation Panel</title>
-    <script src="/socket.io/socket.io.js"></script>
-    <style>
-        :root {
-            --bg-main: #070b14;
-            --bg-card: rgba(15, 23, 42, 0.88);
-            --bg-input: #090f1c;
-            --border: rgba(148, 163, 184, 0.16);
-            --text-primary: #f8fafc;
-            --text-secondary: #94a3b8;
-            --accent: #22c55e;
-            --accent-hover: #16a34a;
-            --highlight: #38bdf8;
-        }
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hexa WhatsApp Bot — Device Link & Control</title>
+  <style>
+    :root {
+      --bg: #0b111a;
+      --card: #121b28;
+      --card-border: #223146;
+      --text: #eef4fb;
+      --muted: #93a6be;
+      --accent: #16a34a;
+      --accent-hover: #15803d;
+      --danger: #dc2626;
+      --warn: #d97706;
+    }
 
-        * {
-            box-sizing: border-box;
-        }
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
 
-        body {
-            margin: 0;
-            min-height: 100vh;
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-            background:
-                radial-gradient(circle at top left, rgba(56, 189, 248, 0.14), transparent 45%),
-                radial-gradient(circle at bottom right, rgba(34, 197, 94, 0.14), transparent 45%),
-                var(--bg-main);
-            color: var(--text-primary);
-            display: flex;
-            flex-direction: column;
-        }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
 
-        .topbar {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            padding: 18px 28px;
-            border-bottom: 1px solid var(--border);
-            background: rgba(7, 11, 20, 0.72);
-            backdrop-filter: blur(10px);
-        }
+    .container {
+      width: 100%;
+      max-width: 780px;
+      background: var(--card);
+      border: 1px solid var(--card-border);
+      border-radius: 14px;
+      padding: 28px;
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.35);
+    }
 
-        .brand {
-            font-size: 18px;
-            font-weight: 700;
-            letter-spacing: 0.3px;
-        }
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--card-border);
+    }
 
-        .brand span {
-            color: var(--accent);
-        }
+    .brand h1 {
+      font-size: 1.35rem;
+      font-weight: 700;
+      letter-spacing: 0.2px;
+    }
 
-        .pill {
-            font-size: 12px;
-            font-weight: 600;
-            padding: 6px 12px;
-            border-radius: 999px;
-            color: var(--highlight);
-            background: rgba(56, 189, 248, 0.12);
-            border: 1px solid rgba(56, 189, 248, 0.28);
-        }
+    .brand p {
+      color: var(--muted);
+      font-size: 0.9rem;
+      margin-top: 4px;
+    }
 
-        .layout {
-            width: 100%;
-            max-width: 1020px;
-            margin: 36px auto;
-            padding: 0 20px;
-            display: grid;
-            grid-template-columns: 1.1fr 0.9fr;
-            gap: 24px;
-        }
+    .badge {
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      background: #1e293b;
+      color: #cbd5e1;
+      border: 1px solid #334155;
+    }
 
-        @media (max-width: 840px) {
-            .layout {
-                grid-template-columns: 1fr;
-                margin: 20px auto;
-            }
-        }
+    .badge.connected {
+      background: rgba(22, 163, 74, 0.16);
+      color: #4ade80;
+      border-color: rgba(22, 163, 74, 0.45);
+    }
 
-        .card {
-            background: var(--bg-card);
-            border: 1px solid var(--border);
-            border-radius: 18px;
-            padding: 28px;
-            box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
-        }
+    .badge.qr, .badge.connecting, .badge.reconnecting {
+      background: rgba(217, 119, 6, 0.16);
+      color: #fbbf24;
+      border-color: rgba(217, 119, 6, 0.45);
+    }
 
-        h1 {
-            margin: 0 0 10px;
-            font-size: 28px;
-            line-height: 1.25;
-        }
+    .badge.error, .badge.logged_out {
+      background: rgba(220, 38, 38, 0.16);
+      color: #f87171;
+      border-color: rgba(220, 38, 38, 0.45);
+    }
 
-        h2 {
-            margin: 0 0 14px;
-            font-size: 20px;
-        }
+    .status-bar {
+      margin-top: 14px;
+      font-size: 0.9rem;
+      color: var(--muted);
+    }
 
-        .subtitle {
-            margin: 0 0 22px;
-            color: var(--text-secondary);
-            font-size: 14px;
-            line-height: 1.6;
-        }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 20px;
+      margin-top: 22px;
+    }
 
-        .features-grid {
-            display: grid;
-            grid-template-columns: repeat(2, minmax(0, 1fr));
-            gap: 12px;
-        }
+    .panel {
+      background: #0e1621;
+      border: 1px solid var(--card-border);
+      border-radius: 10px;
+      padding: 18px;
+    }
 
-        @media (max-width: 520px) {
-            .features-grid {
-                grid-template-columns: 1fr;
-            }
-        }
+    .panel h2 {
+      font-size: 1rem;
+      margin-bottom: 8px;
+    }
 
-        .feature-item {
-            background: rgba(9, 15, 28, 0.72);
-            border: 1px solid var(--border);
-            border-radius: 12px;
-            padding: 14px;
-        }
+    .panel p {
+      font-size: 0.86rem;
+      color: var(--muted);
+      line-height: 1.45;
+      margin-bottom: 14px;
+    }
 
-        .feature-title {
-            font-size: 14px;
-            font-weight: 600;
-            margin-bottom: 4px;
-        }
+    label {
+      display: block;
+      font-size: 0.84rem;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
 
-        .feature-desc {
-            font-size: 12px;
-            color: var(--text-secondary);
-            line-height: 1.45;
-        }
+    input {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--card-border);
+      background: var(--card);
+      color: var(--text);
+      font-size: 0.95rem;
+      margin-bottom: 12px;
+    }
 
-        label {
-            display: block;
-            font-size: 13px;
-            color: var(--text-secondary);
-            margin-bottom: 8px;
-        }
+    button {
+      width: 100%;
+      padding: 10px 14px;
+      border: none;
+      border-radius: 8px;
+      font-size: 0.92rem;
+      font-weight: 600;
+      cursor: pointer;
+      color: #ffffff;
+      background: var(--accent);
+    }
 
-        input {
-            width: 100%;
-            padding: 13px 14px;
-            border-radius: 10px;
-            border: 1px solid var(--border);
-            background: var(--bg-input);
-            color: var(--text-primary);
-            font-size: 16px;
-            margin-bottom: 14px;
-            outline: none;
-        }
+    button:hover {
+      background: var(--accent-hover);
+    }
 
-        input:focus {
-            border-color: var(--highlight);
-        }
+    button.secondary {
+      margin-top: 10px;
+      background: #243447;
+    }
 
-        button {
-            width: 100%;
-            padding: 13px;
-            border: none;
-            border-radius: 10px;
-            background: var(--accent);
-            color: #052e16;
-            font-size: 15px;
-            font-weight: 700;
-            cursor: pointer;
-            transition: background 0.2s ease, color 0.2s ease;
-        }
+    button.secondary:hover {
+      background: #30455e;
+    }
 
-        button:hover {
-            background: var(--accent-hover);
-            color: #ffffff;
-        }
+    .code-box {
+      margin-top: 14px;
+      padding: 12px;
+      border-radius: 8px;
+      background: var(--card);
+      border: 1px dashed #3b5270;
+      text-align: center;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 1.25rem;
+      letter-spacing: 3px;
+      color: #86efac;
+      min-height: 48px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
 
-        .code-box {
-            margin-top: 18px;
-            padding: 16px;
-            border-radius: 12px;
-            background: var(--bg-input);
-            border: 1px dashed rgba(74, 222, 128, 0.5);
-            text-align: center;
-            font-size: 26px;
-            font-weight: 800;
-            letter-spacing: 4px;
-            color: #4ade80;
-            display: none;
-        }
+    .qr-box {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 220px;
+      border-radius: 8px;
+      background: var(--card);
+      border: 1px solid var(--card-border);
+      padding: 12px;
+    }
 
-        .status-box {
-            margin-top: 14px;
-            padding: 12px 14px;
-            border-radius: 10px;
-            background: rgba(9, 15, 28, 0.72);
-            border: 1px solid var(--border);
-            font-size: 13px;
-            color: #e2e8f0;
-            line-height: 1.5;
-            min-height: 44px;
-        }
+    .qr-box img {
+      max-width: 220px;
+      width: 100%;
+      height: auto;
+      border-radius: 6px;
+      background: #ffffff;
+      padding: 6px;
+    }
 
-        .guide {
-            margin-top: 18px;
-            padding-top: 16px;
-            border-top: 1px solid var(--border);
-            font-size: 12px;
-            color: var(--text-secondary);
-            line-height: 1.65;
-        }
-    </style>
+    .message-log {
+      margin-top: 12px;
+      font-size: 0.85rem;
+      color: #fca5a5;
+      min-height: 20px;
+    }
+  </style>
 </head>
 <body>
-    <header class="topbar">
-        <div class="brand">Hexa <span>WhatsApp</span> Bot</div>
-        <div class="pill">Pairing Code Engine</div>
-    </header>
+  <div class="container">
+    <div class="header">
+      <div class="brand">
+        <h1>Hexa WhatsApp Bot</h1>
+        <p>Device Linking &amp; Runtime Control Panel</p>
+      </div>
+      <span id="statusBadge" class="badge">DISCONNECTED</span>
+    </div>
 
-    <main class="layout">
-        <section class="card">
-            <h1>Automated WhatsApp Control Panel</h1>
-            <p class="subtitle">
-                Link your WhatsApp account using an 8-digit pairing code to enable group welcome/goodbye messages, group moderation commands, anti-delete recovery, QR generation, and sticker creation.
-            </p>
+    <div id="statusDetail" class="status-bar">Waiting for socket status...</div>
 
-            <div class="features-grid">
-                <div class="feature-item">
-                    <div class="feature-title">Welcome &amp; Goodbye</div>
-                    <div class="feature-desc">Automatic join greetings and departure notices for group members.</div>
-                </div>
-                <div class="feature-item">
-                    <div class="feature-title">Group Controls</div>
-                    <div class="feature-desc">Manage groups with .mute, .unmute, .tagall, and .kick commands.</div>
-                </div>
-                <div class="feature-item">
-                    <div class="feature-title">Anti-Delete</div>
-                    <div class="feature-desc">Recovers deleted standard messages and media (excluding view-once).</div>
-                </div>
-                <div class="feature-item">
-                    <div class="feature-title">QR &amp; Sticker Tools</div>
-                    <div class="feature-desc">Generate QR codes via .qr and convert photos to stickers via .s.</div>
-                </div>
-            </div>
-        </section>
+    <div class="grid">
+      <div class="panel">
+        <h2>Link via Pairing Code</h2>
+        <p>Enter your WhatsApp phone number in international format without + or spaces.</p>
 
-        <section class="card">
-            <h2>Connect WhatsApp</h2>
-            <label for="phone">Phone Number (Include country code, e.g. 94771234567)</label>
-            <input type="text" id="phone" placeholder="947XXXXXXXX" autocomplete="off">
-            <button type="button" onclick="requestPairing()">Get Pairing Code</button>
+        <label for="phoneInput">WhatsApp Number</label>
+        <input id="phoneInput" type="text" placeholder="94774075773" autocomplete="tel" />
 
-            <div id="codeBox" class="code-box"></div>
-            <div id="statusBox" class="status-box">Ready. Enter your WhatsApp number to request a pairing code.</div>
+        <button id="pairingBtn" type="button">Get Pairing Code</button>
+        <div id="pairingCodeBox" class="code-box">---- ----</div>
+        <div id="errorMsg" class="message-log"></div>
 
-            <div class="guide">
-                1. Click <strong>Get Pairing Code</strong> to generate your code.<br>
-                2. Open WhatsApp and go to <strong>Linked Devices &gt; Link with phone number</strong>.<br>
-                3. Enter the generated code to link your bot session.
-            </div>
-        </section>
-    </main>
+        <button id="resetBtn" class="secondary" type="button">Reset Session</button>
+      </div>
 
-    <script>
-        const socket = io();
+      <div class="panel">
+        <h2>Link via QR Code</h2>
+        <p>Open WhatsApp &gt; Linked Devices &gt; Link a Device and scan the QR code below.</p>
+        <div id="qrContainer" class="qr-box">
+          <span style="color: var(--muted); font-size: 0.86rem;">QR code will appear here when emitted.</span>
+        </div>
+      </div>
+    </div>
+  </div>
 
-        function requestPairing() {
-            const phone = document.getElementById('phone').value.trim();
-            const statusBox = document.getElementById('statusBox');
-            if (!phone) {
-                statusBox.innerText = 'Please enter a valid WhatsApp number.';
-                return;
-            }
-            statusBox.innerText = 'Generating pairing code... Please wait.';
-            socket.emit('request-pairing', phone);
-        }
+  <script src="/socket.io/socket.io.js"></script>
+  <script>
+    const socket = io();
 
-        socket.on('pairing-code', (code) => {
-            const codeBox = document.getElementById('codeBox');
-            const statusBox = document.getElementById('statusBox');
-            codeBox.style.display = 'block';
-            codeBox.innerText = code;
-            statusBox.innerText = 'Go to WhatsApp > Linked Devices > Link with phone number and enter this code.';
-        });
+    const statusBadge = document.getElementById('statusBadge');
+    const statusDetail = document.getElementById('statusDetail');
+    const phoneInput = document.getElementById('phoneInput');
+    const pairingBtn = document.getElementById('pairingBtn');
+    const resetBtn = document.getElementById('resetBtn');
+    const pairingCodeBox = document.getElementById('pairingCodeBox');
+    const errorMsg = document.getElementById('errorMsg');
+    const qrContainer = document.getElementById('qrContainer');
 
-        socket.on('bot-connected', (msg) => {
-            document.getElementById('statusBox').innerText = msg;
-        });
+    function formatCode(code) {
+      const clean = String(code || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
+      if (clean.length === 8) {
+        return `${clean.slice(0, 4)}-${clean.slice(4)}`;
+      }
+      return clean || '---- ----';
+    }
 
-        socket.on('error-msg', (err) => {
-            document.getElementById('statusBox').innerText = err;
-        });
-    </script>
+    socket.on('bot-status', (data) => {
+      const state = data?.status || 'disconnected';
+      statusBadge.textContent = state.replace('_', ' ').toUpperCase();
+      statusBadge.className = `badge ${state}`;
+      if (data?.detail) {
+        statusDetail.textContent = data.detail;
+      }
+    });
+
+    socket.on('pairing-code', (data) => {
+      errorMsg.textContent = '';
+      pairingCodeBox.textContent = formatCode(data?.code);
+    });
+
+    socket.on('pairing-error', (data) => {
+      errorMsg.textContent = data?.message || 'Pairing request failed.';
+    });
+
+    socket.on('qr-code', (dataUrl) => {
+      if (!dataUrl) {
+        qrContainer.innerHTML = '<span style="color: var(--muted); font-size: 0.86rem;">Connected — no QR required.</span>';
+        return;
+      }
+      qrContainer.innerHTML = `<img src="${dataUrl}" alt="WhatsApp QR Code" />`;
+    });
+
+    pairingBtn.addEventListener('click', () => {
+      errorMsg.textContent = '';
+      pairingCodeBox.textContent = 'Requesting...';
+      socket.emit('request-pairing', { phone: phoneInput.value.trim() });
+    });
+
+    resetBtn.addEventListener('click', () => {
+      errorMsg.textContent = '';
+      pairingCodeBox.textContent = '---- ----';
+      socket.emit('reset-session');
+    });
+  </script>
 </body>
 </html>
