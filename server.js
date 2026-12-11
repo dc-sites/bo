@@ -25,6 +25,7 @@ const PORT = process.env.PORT || 3000;
 const SESSION_DIR = path.join(__dirname, 'sessions');
 const PREFIX = '.';
 const MAX_CACHE_SIZE = 500;
+const MAX_SENT_IDS = 1000;
 
 app.use(express.json());
 
@@ -40,6 +41,26 @@ let welcomeEnabled = true;
 
 // In-memory message cache for Anti-Delete (resets on restart/spin-down)
 const messageCache = new Map();
+
+// Tracks outgoing bot message IDs so fromMe commands do not trigger reply loops
+const sentBotIds = new Set();
+
+function recordSentMessage(sent) {
+  const id = sent?.key?.id;
+  if (!id) return;
+  sentBotIds.add(id);
+  if (sentBotIds.size > MAX_SENT_IDS) {
+    const oldest = sentBotIds.values().next().value;
+    sentBotIds.delete(oldest);
+  }
+}
+
+async function sendBotMessage(jid, content, options = {}) {
+  if (!sock) return null;
+  const sent = await sock.sendMessage(jid, content, options);
+  recordSentMessage(sent);
+  return sent;
+}
 
 function cacheMessage(msg) {
   if (!msg?.key?.id || !msg?.message) return;
@@ -119,6 +140,7 @@ async function resetSession() {
     sock = null;
   }
   latestQrDataUrl = null;
+  sentBotIds.clear();
   if (fs.existsSync(SESSION_DIR)) {
     fs.rmSync(SESSION_DIR, { recursive: true, force: true });
   }
@@ -168,22 +190,22 @@ async function handleCommand(msg, text) {
       '',
       '_Anti-Delete is active for cached non-view-once messages._'
     ].join('\n');
-    await sock.sendMessage(chatId, { text: menuText }, { quoted: msg });
+    await sendBotMessage(chatId, { text: menuText }, { quoted: msg });
     return;
   }
 
   if (cmd === 'ping') {
     const start = Date.now();
-    await sock.sendMessage(chatId, { text: 'Pong!' }, { quoted: msg });
+    await sendBotMessage(chatId, { text: 'Pong!' }, { quoted: msg });
     const latency = Date.now() - start;
-    await sock.sendMessage(chatId, { text: `Latency: *${latency} ms*` });
+    await sendBotMessage(chatId, { text: `Latency: *${latency} ms*` });
     return;
   }
 
   if (cmd === 'qr') {
     const payload = argText || 'https://hexa.example.com';
     const qrBuffer = await QRCode.toBuffer(payload, { width: 512, margin: 2 });
-    await sock.sendMessage(
+    await sendBotMessage(
       chatId,
       {
         image: qrBuffer,
@@ -200,7 +222,7 @@ async function handleCommand(msg, text) {
     const targetImg = quotedImg || directImg;
 
     if (!targetImg) {
-      await sock.sendMessage(
+      await sendBotMessage(
         chatId,
         { text: `Reply to an image or send an image with caption *${PREFIX}s*.` },
         { quoted: msg }
@@ -209,13 +231,13 @@ async function handleCommand(msg, text) {
     }
 
     const imgBuffer = await mediaToBuffer(targetImg, 'image');
-    await sock.sendMessage(chatId, { sticker: imgBuffer }, { quoted: msg });
+    await sendBotMessage(chatId, { sticker: imgBuffer }, { quoted: msg });
     return;
   }
 
   if (!isGroup) {
     if (['tagall', 'mute', 'unmute', 'welcome'].includes(cmd)) {
-      await sock.sendMessage(chatId, { text: 'This command can only be used in a group.' }, { quoted: msg });
+      await sendBotMessage(chatId, { text: 'This command can only be used in a group.' }, { quoted: msg });
     }
     return;
   }
@@ -225,19 +247,19 @@ async function handleCommand(msg, text) {
     const mentions = metadata.participants.map((p) => p.id);
     const header = argText ? `${argText}\n\n` : '*Group Mention:*\n';
     const list = mentions.map((jid) => `@${jid.split('@')[0]}`).join(' ');
-    await sock.sendMessage(chatId, { text: `${header}${list}`, mentions }, { quoted: msg });
+    await sendBotMessage(chatId, { text: `${header}${list}`, mentions }, { quoted: msg });
     return;
   }
 
   if (cmd === 'mute') {
     await sock.groupSettingUpdate(chatId, 'announcement');
-    await sock.sendMessage(chatId, { text: 'Group muted. Only admins can send messages now.' });
+    await sendBotMessage(chatId, { text: 'Group muted. Only admins can send messages now.' });
     return;
   }
 
   if (cmd === 'unmute') {
     await sock.groupSettingUpdate(chatId, 'not_announcement');
-    await sock.sendMessage(chatId, { text: 'Group unmuted. All members can send messages now.' });
+    await sendBotMessage(chatId, { text: 'Group unmuted. All members can send messages now.' });
     return;
   }
 
@@ -245,12 +267,12 @@ async function handleCommand(msg, text) {
     const mode = argText.toLowerCase();
     if (mode === 'on') {
       welcomeEnabled = true;
-      await sock.sendMessage(chatId, { text: 'Welcome and goodbye messages are now *ON*.' });
+      await sendBotMessage(chatId, { text: 'Welcome and goodbye messages are now *ON*.' });
     } else if (mode === 'off') {
       welcomeEnabled = false;
-      await sock.sendMessage(chatId, { text: 'Welcome and goodbye messages are now *OFF*.' });
+      await sendBotMessage(chatId, { text: 'Welcome and goodbye messages are now *OFF*.' });
     } else {
-      await sock.sendMessage(
+      await sendBotMessage(
         chatId,
         { text: `Usage: *${PREFIX}welcome on* or *${PREFIX}welcome off*` },
         { quoted: msg }
@@ -275,7 +297,7 @@ async function handleAntiDelete(msg) {
   const bodyText = extractText(original.message);
 
   if (bodyText) {
-    await sock.sendMessage(chatId, {
+    await sendBotMessage(chatId, {
       text: `*Anti-Delete Alert*\nFrom: ${senderTag}\nDeleted message:\n${bodyText}`,
       mentions: [senderJid]
     });
@@ -284,7 +306,7 @@ async function handleAntiDelete(msg) {
 
   if (original.message.imageMessage) {
     const buf = await mediaToBuffer(original.message.imageMessage, 'image');
-    await sock.sendMessage(chatId, {
+    await sendBotMessage(chatId, {
       image: buf,
       caption: `*Anti-Delete Alert*\nImage deleted by ${senderTag}`,
       mentions: [senderJid]
@@ -360,12 +382,12 @@ async function startBot() {
         const mentions = event.participants;
         const tags = mentions.map((jid) => `@${jid.split('@')[0]}`).join(', ');
         if (event.action === 'add') {
-          await sock.sendMessage(event.id, {
+          await sendBotMessage(event.id, {
             text: `Welcome to the group, ${tags}!`,
             mentions
           });
         } else if (event.action === 'remove') {
-          await sock.sendMessage(event.id, {
+          await sendBotMessage(event.id, {
             text: `Goodbye, ${tags}.`,
             mentions
           });
@@ -379,7 +401,10 @@ async function startBot() {
       if (type !== 'notify') return;
       for (const msg of messages || []) {
         try {
-          if (!msg?.message || msg.key?.fromMe) continue;
+          if (!msg?.message) continue;
+
+          // Ignore outgoing messages sent by this bot so it cannot loop on its own replies
+          if (msg.key?.fromMe && sentBotIds.has(msg.key.id)) continue;
 
           if (msg.message.protocolMessage) {
             await handleAntiDelete(msg);
