@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Hexa WhatsApp Bot — Cloud Automation Panel</title>
+    <script src="/socket.io/socket.io.js"></script>
+    <style>
+        :root {
+            --bg-main: #070b14;
+            --bg-card: rgba(15, 23, 42, 0.88);
+            --bg-input: #090f1c;
+            --border: rgba(148, 163, 184, 0.16);
+            --text-primary: #f8fafc;
+            --text-secondary: #94a3b8;
+            --accent: #22c55e;
+            --accent-hover: #16a34a;
+            --highlight: #38bdf8;
+        }
+
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            margin: 0;
+            min-height: 100vh;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            background:
+                radial-gradient(circle at top left, rgba(56, 189, 248, 0.14), transparent 45%),
+                radial-gradient(circle at bottom right, rgba(34, 197, 94, 0.14), transparent 45%),
+                var(--bg-main);
+            color: var(--text-primary);
+            display: flex;
+            flex-direction: column;
+        }
+
+        .topbar {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 18px 28px;
+            border-bottom: 1px solid var(--border);
+            background: rgba(7, 11, 20, 0.72);
+            backdrop-filter: blur(10px);
+        }
+
+        .brand {
+            font-size: 18px;
+            font-weight: 700;
+            letter-spacing: 0.3px;
+        }
+
+        .brand span {
+            color: var(--accent);
+        }
+
+        .pill {
+            font-size: 12px;
+            font-weight: 600;
+            padding: 6px 12px;
+            border-radius: 999px;
+            color: var(--highlight);
+            background: rgba(56, 189, 248, 0.12);
+            border: 1px solid rgba(56, 189, 248, 0.28);
+        }
+
+        .layout {
+            width: 100%;
+            max-width: 1020px;
+            margin: 36px auto;
+            padding: 0 20px;
+            display: grid;
+            grid-template-columns: 1.1fr 0.9fr;
+            gap: 24px;
+        }
+
+        @media (max-width: 840px) {
+            .layout {
+                grid-template-columns: 1fr;
+                margin: 20px auto;
+            }
+        }
+
+        .card {
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 18px;
+            padding: 28px;
+            box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+        }
+
+        h1 {
+            margin: 0 0 10px;
+            font-size: 28px;
+            line-height: 1.25;
+        }
+
+        h2 {
+            margin: 0 0 14px;
+            font-size: 20px;
+        }
+
+        .subtitle {
+            margin: 0 0 22px;
+            color: var(--text-secondary);
+            font-size: 14px;
+            line-height: 1.6;
+        }
+
+        .features-grid {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 12px;
+        }
+
+        @media (max-width: 520px) {
+            .features-grid {
+                grid-template-columns: 1fr;
+            }
+        }
+
+        .feature-item {
+            background: rgba(9, 15, 28, 0.72);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 14px;
+        }
+
+        .feature-title {
+            font-size: 14px;
+            font-weight: 600;
+            margin-bottom: 4px;
+        }
+
+        .feature-desc {
+            font-size: 12px;
+            color: var(--text-secondary);
+            line-height: 1.45;
+        }
+
+        label {
+            display: block;
+            font-size: 13px;
+            color: var(--text-secondary);
+            margin-bottom: 8px;
+        }
+
+        input {
+            width: 100%;
+            padding: 13px 14px;
+            border-radius: 10px;
+            border: 1px solid var(--border);
+            background: var(--bg-input);
+            color: var(--text-primary);
+            font-size: 16px;
+            margin-bottom: 14px;
+            outline: none;
+        }
+
+        input:focus {
+            border-color: var(--highlight);
+        }
+
+        button {
+            width: 100%;
+            padding: 13px;
+            border: none;
+            border-radius: 10px;
+            background: var(--accent);
+            color: #052e16;
+            font-size: 15px;
+            font-weight: 700;
+            cursor: pointer;
+            transition: background 0.2s ease, color 0.2s ease;
+        }
+
+        button:hover {
+            background: var(--accent-hover);
+            color: #ffffff;
+        }
+
+        .code-box {
+            margin-top: 18px;
+            padding: 16px;
+            border-radius: 12px;
+            background: var(--bg-input);
+            border: 1px dashed rgba(74, 222, 128, 0.5);
+            text-align: center;
+            font-size: 26px;
+            font-weight: 800;
+            letter-spacing: 4px;
+            color: #4ade80;
+            display: none;
+        }
+
+        .status-box {
+            margin-top: 14px;
+            padding: 12px 14px;
+            border-radius: 10px;
+            background: rgba(9, 15, 28, 0.72);
+            border: 1px solid var(--border);
+            font-size: 13px;
+            color: #e2e8f0;
+            line-height: 1.5;
+            min-height: 44px;
+        }
+
+        .guide {
+            margin-top: 18px;
+            padding-top: 16px;
+            border-top: 1px solid var(--border);
+            font-size: 12px;
+            color: var(--text-secondary);
+            line-height: 1.65;
+        }
+    </style>
+</head>
+<body>
+    <header class="topbar">
+        <div class="brand">Hexa <span>WhatsApp</span> Bot</div>
+        <div class="pill">Pairing Code Engine</div>
+    </header>
+
+    <main class="layout">
+        <section class="card">
+            <h1>Automated WhatsApp Control Panel</h1>
+            <p class="subtitle">
+                Link your WhatsApp account using an 8-digit pairing code to enable group welcome/goodbye messages, group moderation commands, anti-delete recovery, QR generation, and sticker creation.
+            </p>
+
+            <div class="features-grid">
+                <div class="feature-item">
+                    <div class="feature-title">Welcome &amp; Goodbye</div>
+                    <div class="feature-desc">Automatic join greetings and departure notices for group members.</div>
+                </div>
+                <div class="feature-item">
+                    <div class="feature-title">Group Controls</div>
+                    <div class="feature-desc">Manage groups with .mute, .unmute, .tagall, and .kick commands.</div>
+                </div>
+                <div class="feature-item">
+                    <div class="feature-title">Anti-Delete</div>
+                    <div class="feature-desc">Recovers deleted standard messages and media (excluding view-once).</div>
+                </div>
+                <div class="feature-item">
+                    <div class="feature-title">QR &amp; Sticker Tools</div>
+                    <div class="feature-desc">Generate QR codes via .qr and convert photos to stickers via .s.</div>
+                </div>
+            </div>
+        </section>
+
+        <section class="card">
+            <h2>Connect WhatsApp</h2>
+            <label for="phone">Phone Number (Include country code, e.g. 94771234567)</label>
+            <input type="text" id="phone" placeholder="947XXXXXXXX" autocomplete="off">
+            <button type="button" onclick="requestPairing()">Get Pairing Code</button>
+
+            <div id="codeBox" class="code-box"></div>
+            <div id="statusBox" class="status-box">Ready. Enter your WhatsApp number to request a pairing code.</div>
+
+            <div class="guide">
+                1. Click <strong>Get Pairing Code</strong> to generate your code.<br>
+                2. Open WhatsApp and go to <strong>Linked Devices &gt; Link with phone number</strong>.<br>
+                3. Enter the generated code to link your bot session.
+            </div>
+        </section>
+    </main>
+
+    <script>
+        const socket = io();
+
+        function requestPairing() {
+            const phone = document.getElementById('phone').value.trim();
+            const statusBox = document.getElementById('statusBox');
+            if (!phone) {
+                statusBox.innerText = 'Please enter a valid WhatsApp number.';
+                return;
+            }
+            statusBox.innerText = 'Generating pairing code... Please wait.';
+            socket.emit('request-pairing', phone);
+        }
+
+        socket.on('pairing-code', (code) => {
+            const codeBox = document.getElementById('codeBox');
+            const statusBox = document.getElementById('statusBox');
+            codeBox.style.display = 'block';
+            codeBox.innerText = code;
+            statusBox.innerText = 'Go to WhatsApp > Linked Devices > Link with phone number and enter this code.';
+        });
+
+        socket.on('bot-connected', (msg) => {
+            document.getElementById('statusBox').innerText = msg;
+        });
+
+        socket.on('error-msg', (err) => {
+            document.getElementById('statusBox').innerText = err;
+        });
+    </script>
+</body>
+</html>
