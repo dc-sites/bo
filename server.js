@@ -24,8 +24,8 @@ const io = new Server(server);
 const PORT = process.env.PORT || 3000;
 const SESSION_DIR = path.join(__dirname, 'sessions');
 const PREFIX = '.';
-const MAX_CACHE_SIZE = 500;
-const MAX_SENT_IDS = 1000;
+const MAX_CACHE_SIZE = 800;
+const MAX_SENT_IDS = 1200;
 
 app.use(express.json());
 
@@ -38,6 +38,9 @@ let botStatus = 'disconnected';
 let latestQrDataUrl = null;
 let isStarting = false;
 
+// 'public' = anyone can use allowed commands; 'private' = only owner (fromMe) can use commands
+let botMode = 'public';
+
 const featureFlags = {
   commands: true,
   antidelete: true,
@@ -48,11 +51,15 @@ const featureFlags = {
   groupcontrol: true
 };
 
-// In-memory message cache for Anti-Delete (resets on restart/spin-down)
+// Keyed by `${chatId}:${msgId}` so DMs and groups never collide
 const messageCache = new Map();
 
 // Tracks outgoing bot message IDs so fromMe commands do not trigger reply loops
 const sentBotIds = new Set();
+
+function getCacheKey(chatId, msgId) {
+  return `${chatId || 'unknown'}:${msgId || ''}`;
+}
 
 function setFeatureFlag(name, mode) {
   const key = String(name || '').toLowerCase();
@@ -86,12 +93,20 @@ async function sendBotMessage(jid, content, options = {}) {
 }
 
 function cacheMessage(msg) {
-  if (!msg?.key?.id || !msg?.message) return;
+  const chatId = msg?.key?.remoteJid;
+  const msgId = msg?.key?.id;
+  if (!chatId || !msgId || !msg?.message) return;
+  if (msg.message.protocolMessage) return;
+
+  const cacheKey = getCacheKey(chatId, msgId);
+  if (messageCache.has(cacheKey)) {
+    messageCache.delete(cacheKey);
+  }
   if (messageCache.size >= MAX_CACHE_SIZE) {
     const oldestKey = messageCache.keys().next().value;
     messageCache.delete(oldestKey);
   }
-  messageCache.set(msg.key.id, msg);
+  messageCache.set(cacheKey, msg);
 }
 
 function setStatus(nextStatus, detail = '') {
@@ -164,6 +179,7 @@ async function resetSession() {
   }
   latestQrDataUrl = null;
   sentBotIds.clear();
+  messageCache.clear();
   if (fs.existsSync(SESSION_DIR)) {
     fs.rmSync(SESSION_DIR, { recursive: true, force: true });
   }
@@ -191,11 +207,78 @@ async function mediaToBuffer(mediaObj, mediaType) {
   return Buffer.concat(chunks);
 }
 
+function buildMenuMessage() {
+  const modeIcon = botMode === 'public' ? '🌐' : '🔒';
+  return [
+    '⚡ *HEXA WHATSAPP BOT* ⚡',
+    `${modeIcon} *Access Mode:* ${botMode.toUpperCase()}`,
+    `🛡️ *Anti-Delete:* ${featureFlags.antidelete ? 'ON (DM & Groups)' : 'OFF'}`,
+    '',
+    '📌 *General Commands*',
+    `• 📜 *${PREFIX}menu* — Display command menu`,
+    `• 🏓 *${PREFIX}ping* — Check bot speed & latency`,
+    `• 🔳 *${PREFIX}qr <text/url>* — Generate a QR code`,
+    `• 🖼️ *${PREFIX}s* — Convert image to sticker`,
+    '',
+    '👥 *Group Management*',
+    `• 📣 *${PREFIX}tagall [msg]* — Mention all members`,
+    `• 🔇 *${PREFIX}mute* — Admins-only chat`,
+    `• 🔊 *${PREFIX}unmute* — All-members chat`,
+    '',
+    '⚙️ *Owner Controls*',
+    `• 🔄 *${PREFIX}mode public|private* — Switch bot mode`,
+    `• 🎛️ *${PREFIX}feature [name on|off]* — Toggle features`,
+    '',
+    '━━━━━━━━━━━━━━━━━━━━',
+    '✨ *Hexa Web Solutions*'
+  ].join('\n');
+}
+
+async function handleModeCommand(msg, chatId, argText) {
+  if (!msg.key?.fromMe) {
+    await sendBotMessage(
+      chatId,
+      { text: '🔒 Only the bot owner can change *public* or *private* mode.' },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  const nextMode = argText.toLowerCase();
+  if (!nextMode) {
+    await sendBotMessage(
+      chatId,
+      {
+        text: `🌐 Current mode: *${botMode.toUpperCase()}*\nUsage: *${PREFIX}mode public* or *${PREFIX}mode private*`
+      },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  if (nextMode !== 'public' && nextMode !== 'private') {
+    await sendBotMessage(
+      chatId,
+      { text: `⚠️ Invalid mode. Use *${PREFIX}mode public* or *${PREFIX}mode private*.` },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  botMode = nextMode;
+  const icon = botMode === 'public' ? '🌐' : '🔒';
+  await sendBotMessage(
+    chatId,
+    { text: `${icon} Bot mode switched to *${botMode.toUpperCase()}*.` },
+    { quoted: msg }
+  );
+}
+
 async function handleFeatureCommand(msg, chatId, argText) {
   if (!msg.key?.fromMe) {
     await sendBotMessage(
       chatId,
-      { text: 'Only the bot owner account can change feature toggles.' },
+      { text: '🔒 Only the bot owner can change feature toggles.' },
       { quoted: msg }
     );
     return;
@@ -207,17 +290,19 @@ async function handleFeatureCommand(msg, chatId, argText) {
 
   if (!targetName) {
     const lines = Object.entries(featureFlags).map(
-      ([name, enabled]) => `• *${name}*: ${enabled ? 'ON' : 'OFF'}`
+      ([name, enabled]) => `• ${enabled ? '✅' : '⛔'} *${name}*: *${enabled ? 'ON' : 'OFF'}*`
     );
     await sendBotMessage(
       chatId,
       {
         text: [
-          '*HEXA BOT — FEATURE TOGGLES*',
+          '🎛️ *HEXA BOT — FEATURE TOGGLES*',
           '',
           ...lines,
           '',
-          `Usage: *${PREFIX}feature <name> on|off*`
+          `Usage: *${PREFIX}feature <name> on|off*`,
+          '',
+          '✨ *Hexa Web Solutions*'
         ].join('\n')
       },
       { quoted: msg }
@@ -230,7 +315,7 @@ async function handleFeatureCommand(msg, chatId, argText) {
     await sendBotMessage(
       chatId,
       {
-        text: `Invalid feature or mode. Features: *${Object.keys(featureFlags).join(', ')}*. Usage: *${PREFIX}feature <name> on|off*`
+        text: `⚠️ Invalid feature or mode. Features: *${Object.keys(featureFlags).join(', ')}*.\nUsage: *${PREFIX}feature <name> on|off*`
       },
       { quoted: msg }
     );
@@ -239,7 +324,7 @@ async function handleFeatureCommand(msg, chatId, argText) {
 
   await sendBotMessage(
     chatId,
-    { text: `Feature *${targetName}* is now *${result ? 'ON' : 'OFF'}*.` },
+    { text: `${result ? '✅' : '⛔'} Feature *${targetName}* is now *${result ? 'ON' : 'OFF'}*.` },
     { quoted: msg }
   );
 }
@@ -247,52 +332,45 @@ async function handleFeatureCommand(msg, chatId, argText) {
 async function handleCommand(msg, text) {
   const chatId = msg.key.remoteJid;
   const isGroup = chatId.endsWith('@g.us');
+  const isOwner = Boolean(msg.key?.fromMe);
   const rawArgs = text.slice(PREFIX.length).trim().split(/\s+/);
   const cmd = (rawArgs.shift() || '').toLowerCase();
   const argText = rawArgs.join(' ').trim();
+
+  if (cmd === 'mode') {
+    await handleModeCommand(msg, chatId, argText);
+    return;
+  }
 
   if (cmd === 'feature' || cmd === 'toggle') {
     await handleFeatureCommand(msg, chatId, argText);
     return;
   }
 
-  if (!featureFlags.commands) {
+  if (botMode === 'private' && !isOwner) {
+    return;
+  }
+
+  if (!featureFlags.commands && !isOwner) {
     return;
   }
 
   if (cmd === 'menu' || cmd === 'help') {
-    const statusSummary = Object.entries(featureFlags)
-      .map(([k, v]) => `${k}: ${v ? 'ON' : 'OFF'}`)
-      .join(' | ');
-    const menuText = [
-      '*HEXA WHATSAPP BOT — COMMAND MENU*',
-      '',
-      `• *${PREFIX}menu* — Show this command list`,
-      `• *${PREFIX}ping* — Check bot response & uptime`,
-      `• *${PREFIX}qr <text or url>* — Generate a QR code image`,
-      `• *${PREFIX}s* — Convert quoted/captioned image to sticker`,
-      `• *${PREFIX}tagall [message]* — Mention all group members`,
-      `• *${PREFIX}mute* — Allow only admins to send messages (Group)`,
-      `• *${PREFIX}unmute* — Allow all members to send messages (Group)`,
-      `• *${PREFIX}feature [name on|off]* — View or toggle bot features`,
-      '',
-      `_Features: ${statusSummary}_`
-    ].join('\n');
-    await sendBotMessage(chatId, { text: menuText }, { quoted: msg });
+    await sendBotMessage(chatId, { text: buildMenuMessage() }, { quoted: msg });
     return;
   }
 
   if (cmd === 'ping') {
     const start = Date.now();
-    await sendBotMessage(chatId, { text: 'Pong!' }, { quoted: msg });
+    await sendBotMessage(chatId, { text: '🏓 *Pong!*' }, { quoted: msg });
     const latency = Date.now() - start;
-    await sendBotMessage(chatId, { text: `Latency: *${latency} ms*` });
+    await sendBotMessage(chatId, { text: `⚡ Latency: *${latency} ms*` });
     return;
   }
 
   if (cmd === 'qr') {
     if (!featureFlags.qr) {
-      await sendBotMessage(chatId, { text: 'QR command is currently *OFF*.' }, { quoted: msg });
+      await sendBotMessage(chatId, { text: '⛔ QR command is currently *OFF*.' }, { quoted: msg });
       return;
     }
     const payload = argText || 'https://hexa.example.com';
@@ -301,7 +379,7 @@ async function handleCommand(msg, text) {
       chatId,
       {
         image: qrBuffer,
-        caption: `QR Code generated for:\n${payload}`
+        caption: `🔳 *QR Code Generated*\n${payload}\n\n✨ *Hexa Web Solutions*`
       },
       { quoted: msg }
     );
@@ -310,7 +388,7 @@ async function handleCommand(msg, text) {
 
   if (cmd === 's' || cmd === 'sticker') {
     if (!featureFlags.sticker) {
-      await sendBotMessage(chatId, { text: 'Sticker command is currently *OFF*.' }, { quoted: msg });
+      await sendBotMessage(chatId, { text: '⛔ Sticker command is currently *OFF*.' }, { quoted: msg });
       return;
     }
     const quotedImg = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage?.imageMessage;
@@ -320,7 +398,7 @@ async function handleCommand(msg, text) {
     if (!targetImg) {
       await sendBotMessage(
         chatId,
-        { text: `Reply to an image or send an image with caption *${PREFIX}s*.` },
+        { text: `🖼️ Reply to an image or send an image with caption *${PREFIX}s*.` },
         { quoted: msg }
       );
       return;
@@ -333,19 +411,23 @@ async function handleCommand(msg, text) {
 
   if (!isGroup) {
     if (['tagall', 'mute', 'unmute'].includes(cmd)) {
-      await sendBotMessage(chatId, { text: 'This command can only be used in a group.' }, { quoted: msg });
+      await sendBotMessage(
+        chatId,
+        { text: '👥 This command can only be used in a group chat.' },
+        { quoted: msg }
+      );
     }
     return;
   }
 
   if (cmd === 'tagall') {
     if (!featureFlags.tagall) {
-      await sendBotMessage(chatId, { text: 'Tagall command is currently *OFF*.' }, { quoted: msg });
+      await sendBotMessage(chatId, { text: '⛔ Tagall command is currently *OFF*.' }, { quoted: msg });
       return;
     }
     const metadata = await sock.groupMetadata(chatId);
     const mentions = metadata.participants.map((p) => p.id);
-    const header = argText ? `${argText}\n\n` : '*Group Mention:*\n';
+    const header = argText ? `📣 *${argText}*\n\n` : '📣 *Group Mention:*\n';
     const list = mentions.map((jid) => `@${jid.split('@')[0]}`).join(' ');
     await sendBotMessage(chatId, { text: `${header}${list}`, mentions }, { quoted: msg });
     return;
@@ -353,21 +435,21 @@ async function handleCommand(msg, text) {
 
   if (cmd === 'mute') {
     if (!featureFlags.groupcontrol) {
-      await sendBotMessage(chatId, { text: 'Group control is currently *OFF*.' }, { quoted: msg });
+      await sendBotMessage(chatId, { text: '⛔ Group control is currently *OFF*.' }, { quoted: msg });
       return;
     }
     await sock.groupSettingUpdate(chatId, 'announcement');
-    await sendBotMessage(chatId, { text: 'Group muted. Only admins can send messages now.' });
+    await sendBotMessage(chatId, { text: '🔇 Group muted. Only admins can send messages now.' });
     return;
   }
 
   if (cmd === 'unmute') {
     if (!featureFlags.groupcontrol) {
-      await sendBotMessage(chatId, { text: 'Group control is currently *OFF*.' }, { quoted: msg });
+      await sendBotMessage(chatId, { text: '⛔ Group control is currently *OFF*.' }, { quoted: msg });
       return;
     }
     await sock.groupSettingUpdate(chatId, 'not_announcement');
-    await sendBotMessage(chatId, { text: 'Group unmuted. All members can send messages now.' });
+    await sendBotMessage(chatId, { text: '🔊 Group unmuted. All members can send messages now.' });
   }
 }
 
@@ -377,21 +459,32 @@ async function handleAntiDelete(msg) {
   const protocolMsg = msg.message?.protocolMessage;
   if (!protocolMsg || protocolMsg.type !== 0) return; // 0 = REVOKE
 
+  const chatId = msg.key?.remoteJid || protocolMsg.key?.remoteJid;
   const revokedId = protocolMsg.key?.id;
-  if (!revokedId) return;
+  if (!chatId || !revokedId) return;
 
-  const original = messageCache.get(revokedId);
+  const original = messageCache.get(getCacheKey(chatId, revokedId));
   if (!original || !original.message) return;
 
-  const chatId = original.key.remoteJid;
-  const senderJid = original.key.participant || original.key.remoteJid;
-  const senderTag = `@${String(senderJid).split('@')[0]}`;
+  const isGroup = chatId.endsWith('@g.us');
+  const senderJid = original.key.participant || chatId;
+  const senderNumber = String(senderJid).split('@')[0];
+  const senderLabel = isGroup ? `@${senderNumber}` : `+${senderNumber}`;
+  const mentions = isGroup ? [senderJid] : [];
+  const scopeLabel = isGroup ? 'Group Chat' : 'Private Chat';
   const bodyText = extractText(original.message);
 
   if (bodyText) {
     await sendBotMessage(chatId, {
-      text: `*Anti-Delete Alert*\nFrom: ${senderTag}\nDeleted message:\n${bodyText}`,
-      mentions: [senderJid]
+      text: [
+        '🗑️ *ANTI-DELETE ALERT*',
+        `📍 *Chat:* ${scopeLabel}`,
+        `👤 *Deleted by:* ${senderLabel}`,
+        `💬 *Message:* ${bodyText}`,
+        '',
+        '✨ *Hexa Web Solutions*'
+      ].join('\n'),
+      mentions
     });
     return;
   }
@@ -400,8 +493,14 @@ async function handleAntiDelete(msg) {
     const buf = await mediaToBuffer(original.message.imageMessage, 'image');
     await sendBotMessage(chatId, {
       image: buf,
-      caption: `*Anti-Delete Alert*\nImage deleted by ${senderTag}`,
-      mentions: [senderJid]
+      caption: [
+        '🗑️ *ANTI-DELETE ALERT*',
+        `📍 *Chat:* ${scopeLabel}`,
+        `👤 *Image deleted by:* ${senderLabel}`,
+        '',
+        '✨ *Hexa Web Solutions*'
+      ].join('\n'),
+      mentions
     });
   }
 }
@@ -481,12 +580,12 @@ async function startBot() {
         const tags = mentions.map((jid) => `@${jid.split('@')[0]}`).join(', ');
         if (event.action === 'add') {
           await sendBotMessage(event.id, {
-            text: `Welcome to the group, ${tags}!`,
+            text: `👋 Welcome to the group, ${tags}!\n\n✨ *Hexa Web Solutions*`,
             mentions
           });
         } else if (event.action === 'remove') {
           await sendBotMessage(event.id, {
-            text: `Goodbye, ${tags}.`,
+            text: `👋 Goodbye, ${tags}.\n\n✨ *Hexa Web Solutions*`,
             mentions
           });
         }
