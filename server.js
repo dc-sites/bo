@@ -37,13 +37,36 @@ let sock = null;
 let botStatus = 'disconnected';
 let latestQrDataUrl = null;
 let isStarting = false;
-let welcomeEnabled = true;
+
+const featureFlags = {
+  commands: true,
+  antidelete: true,
+  welcome: true,
+  sticker: true,
+  qr: true,
+  tagall: true,
+  groupcontrol: true
+};
 
 // In-memory message cache for Anti-Delete (resets on restart/spin-down)
 const messageCache = new Map();
 
 // Tracks outgoing bot message IDs so fromMe commands do not trigger reply loops
 const sentBotIds = new Set();
+
+function setFeatureFlag(name, mode) {
+  const key = String(name || '').toLowerCase();
+  if (!(key in featureFlags)) return null;
+  if (mode === 'on') {
+    featureFlags[key] = true;
+    return true;
+  }
+  if (mode === 'off') {
+    featureFlags[key] = false;
+    return false;
+  }
+  return null;
+}
 
 function recordSentMessage(sent) {
   const id = sent?.key?.id;
@@ -168,6 +191,59 @@ async function mediaToBuffer(mediaObj, mediaType) {
   return Buffer.concat(chunks);
 }
 
+async function handleFeatureCommand(msg, chatId, argText) {
+  if (!msg.key?.fromMe) {
+    await sendBotMessage(
+      chatId,
+      { text: 'Only the bot owner account can change feature toggles.' },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  const parts = argText.split(/\s+/).filter(Boolean);
+  const targetName = (parts[0] || '').toLowerCase();
+  const targetMode = (parts[1] || '').toLowerCase();
+
+  if (!targetName) {
+    const lines = Object.entries(featureFlags).map(
+      ([name, enabled]) => `• *${name}*: ${enabled ? 'ON' : 'OFF'}`
+    );
+    await sendBotMessage(
+      chatId,
+      {
+        text: [
+          '*HEXA BOT — FEATURE TOGGLES*',
+          '',
+          ...lines,
+          '',
+          `Usage: *${PREFIX}feature <name> on|off*`
+        ].join('\n')
+      },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  const result = setFeatureFlag(targetName, targetMode);
+  if (result === null) {
+    await sendBotMessage(
+      chatId,
+      {
+        text: `Invalid feature or mode. Features: *${Object.keys(featureFlags).join(', ')}*. Usage: *${PREFIX}feature <name> on|off*`
+      },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  await sendBotMessage(
+    chatId,
+    { text: `Feature *${targetName}* is now *${result ? 'ON' : 'OFF'}*.` },
+    { quoted: msg }
+  );
+}
+
 async function handleCommand(msg, text) {
   const chatId = msg.key.remoteJid;
   const isGroup = chatId.endsWith('@g.us');
@@ -175,7 +251,19 @@ async function handleCommand(msg, text) {
   const cmd = (rawArgs.shift() || '').toLowerCase();
   const argText = rawArgs.join(' ').trim();
 
+  if (cmd === 'feature' || cmd === 'toggle') {
+    await handleFeatureCommand(msg, chatId, argText);
+    return;
+  }
+
+  if (!featureFlags.commands) {
+    return;
+  }
+
   if (cmd === 'menu' || cmd === 'help') {
+    const statusSummary = Object.entries(featureFlags)
+      .map(([k, v]) => `${k}: ${v ? 'ON' : 'OFF'}`)
+      .join(' | ');
     const menuText = [
       '*HEXA WHATSAPP BOT — COMMAND MENU*',
       '',
@@ -186,9 +274,9 @@ async function handleCommand(msg, text) {
       `• *${PREFIX}tagall [message]* — Mention all group members`,
       `• *${PREFIX}mute* — Allow only admins to send messages (Group)`,
       `• *${PREFIX}unmute* — Allow all members to send messages (Group)`,
-      `• *${PREFIX}welcome on|off* — Toggle welcome/goodbye messages`,
+      `• *${PREFIX}feature [name on|off]* — View or toggle bot features`,
       '',
-      '_Anti-Delete is active for cached non-view-once messages._'
+      `_Features: ${statusSummary}_`
     ].join('\n');
     await sendBotMessage(chatId, { text: menuText }, { quoted: msg });
     return;
@@ -203,6 +291,10 @@ async function handleCommand(msg, text) {
   }
 
   if (cmd === 'qr') {
+    if (!featureFlags.qr) {
+      await sendBotMessage(chatId, { text: 'QR command is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
     const payload = argText || 'https://hexa.example.com';
     const qrBuffer = await QRCode.toBuffer(payload, { width: 512, margin: 2 });
     await sendBotMessage(
@@ -217,6 +309,10 @@ async function handleCommand(msg, text) {
   }
 
   if (cmd === 's' || cmd === 'sticker') {
+    if (!featureFlags.sticker) {
+      await sendBotMessage(chatId, { text: 'Sticker command is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
     const quotedImg = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage?.imageMessage;
     const directImg = msg.message?.imageMessage;
     const targetImg = quotedImg || directImg;
@@ -236,13 +332,17 @@ async function handleCommand(msg, text) {
   }
 
   if (!isGroup) {
-    if (['tagall', 'mute', 'unmute', 'welcome'].includes(cmd)) {
+    if (['tagall', 'mute', 'unmute'].includes(cmd)) {
       await sendBotMessage(chatId, { text: 'This command can only be used in a group.' }, { quoted: msg });
     }
     return;
   }
 
   if (cmd === 'tagall') {
+    if (!featureFlags.tagall) {
+      await sendBotMessage(chatId, { text: 'Tagall command is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
     const metadata = await sock.groupMetadata(chatId);
     const mentions = metadata.participants.map((p) => p.id);
     const header = argText ? `${argText}\n\n` : '*Group Mention:*\n';
@@ -252,36 +352,28 @@ async function handleCommand(msg, text) {
   }
 
   if (cmd === 'mute') {
+    if (!featureFlags.groupcontrol) {
+      await sendBotMessage(chatId, { text: 'Group control is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
     await sock.groupSettingUpdate(chatId, 'announcement');
     await sendBotMessage(chatId, { text: 'Group muted. Only admins can send messages now.' });
     return;
   }
 
   if (cmd === 'unmute') {
+    if (!featureFlags.groupcontrol) {
+      await sendBotMessage(chatId, { text: 'Group control is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
     await sock.groupSettingUpdate(chatId, 'not_announcement');
     await sendBotMessage(chatId, { text: 'Group unmuted. All members can send messages now.' });
-    return;
-  }
-
-  if (cmd === 'welcome') {
-    const mode = argText.toLowerCase();
-    if (mode === 'on') {
-      welcomeEnabled = true;
-      await sendBotMessage(chatId, { text: 'Welcome and goodbye messages are now *ON*.' });
-    } else if (mode === 'off') {
-      welcomeEnabled = false;
-      await sendBotMessage(chatId, { text: 'Welcome and goodbye messages are now *OFF*.' });
-    } else {
-      await sendBotMessage(
-        chatId,
-        { text: `Usage: *${PREFIX}welcome on* or *${PREFIX}welcome off*` },
-        { quoted: msg }
-      );
-    }
   }
 }
 
 async function handleAntiDelete(msg) {
+  if (!featureFlags.antidelete) return;
+
   const protocolMsg = msg.message?.protocolMessage;
   if (!protocolMsg || protocolMsg.type !== 0) return; // 0 = REVOKE
 
@@ -383,7 +475,7 @@ async function startBot() {
     });
 
     sock.ev.on('group-participants.update', async (event) => {
-      if (!welcomeEnabled || !event?.id || !event?.participants?.length) return;
+      if (!featureFlags.welcome || !event?.id || !event?.participants?.length) return;
       try {
         const mentions = event.participants;
         const tags = mentions.map((jid) => `@${jid.split('@')[0]}`).join(', ');
@@ -413,11 +505,15 @@ async function startBot() {
           if (msg.key?.fromMe && sentBotIds.has(msg.key.id)) continue;
 
           if (msg.message.protocolMessage) {
-            await handleAntiDelete(msg);
+            if (featureFlags.antidelete) {
+              await handleAntiDelete(msg);
+            }
             continue;
           }
 
-          cacheMessage(msg);
+          if (featureFlags.antidelete) {
+            cacheMessage(msg);
+          }
 
           const text = extractText(msg.message);
           if (text.startsWith(PREFIX)) {
