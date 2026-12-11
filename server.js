@@ -57,7 +57,7 @@ let botStatus = 'disconnected';
 let latestQrDataUrl = null;
 let isStarting = false;
 
-// 'public' = anyone can use allowed commands; 'private' = only owner (fromMe) can use commands
+
 let botMode = 'public';
 
 let stickerMeta = {
