@@ -1,12 +1,14 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const crypto = require('crypto');
 const http = require('http');
 const express = require('express');
 const { Server } = require('socket.io');
 const pino = require('pino');
 const QRCode = require('qrcode');
 const sharp = require('sharp');
+const { PDFDocument } = require('pdf-lib');
 const ffmpeg = require('fluent-ffmpeg');
 const ffmpegPath = require('@ffmpeg-installer/ffmpeg').path;
 const { Boom } = require('@hapi/boom');
@@ -38,6 +40,8 @@ const io = new Server(server);
 const PORT = process.env.PORT || 3000;
 const SESSION_DIR = path.join(__dirname, 'sessions');
 const SONG_API_URL = process.env.SONG_API_URL || '';
+const TRANSLATE_API_URL = process.env.TRANSLATE_API_URL || 'https://api.mymemory.translated.net/get?q=Hello World!&langpair=en|it';
+const BOT_STARTED_AT = Date.now();
 const PREFIX = '.';
 const MAX_CACHE_SIZE = 800;
 const MAX_SENT_IDS = 1200;
@@ -71,6 +75,18 @@ const featureFlags = {
   song: true,
   mp3: true,
   bigtext: true,
+  count: true,
+  uuid: true,
+  hash: true,
+  crop: true,
+  img2pdf: true,
+  weather: true,
+  wiki: true,
+  stats: true,
+  clearcache: true,
+  unit: true,
+  fancy: true,
+  translate: true,
   qr: true,
   tagall: true,
   groupcontrol: true
@@ -259,9 +275,57 @@ async function buildStickerBuffer(imgBuffer) {
 }
 
 async function stickerToPngBuffer(stickerBuffer) {
-  return await sharp(stickerBuffer, { animated: false })
-    .png()
+  return await sharp(stickerBuffer, { animated: false }).png().toBuffer();
+}
+
+function parseAspectRatio(ratioStr) {
+  const match = String(ratioStr || '')
+    .trim()
+    .match(/^(\d+(?:\.\d+)?)\s*[:/x]\s*(\d+(?:\.\d+)?)$/i);
+  if (!match) return null;
+  const w = Number(match[1]);
+  const h = Number(match[2]);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return null;
+  return w / h;
+}
+
+async function cropImageToRatio(imgBuffer, ratioStr) {
+  const targetRatio = parseAspectRatio(ratioStr);
+  if (!targetRatio) {
+    throw new Error('Invalid ratio. Examples: 1:1, 4:5, 16:9, 9:16');
+  }
+
+  const meta = await sharp(imgBuffer).metadata();
+  const srcW = meta.width || 1000;
+  const srcH = meta.height || 1000;
+  const srcRatio = srcW / srcH;
+
+  let cropW = srcW;
+  let cropH = srcH;
+  if (srcRatio > targetRatio) {
+    cropW = Math.max(1, Math.round(srcH * targetRatio));
+  } else {
+    cropH = Math.max(1, Math.round(srcW / targetRatio));
+  }
+
+  const left = Math.max(0, Math.floor((srcW - cropW) / 2));
+  const top = Math.max(0, Math.floor((srcH - cropH) / 2));
+
+  return await sharp(imgBuffer)
+    .extract({ left, top, width: cropW, height: cropH })
+    .jpeg({ quality: 90 })
     .toBuffer();
+}
+
+async function imageBufferToPdfBuffer(imgBuffer) {
+  const jpegBuf = await sharp(imgBuffer).jpeg({ quality: 90 }).toBuffer();
+  const pdfDoc = await PDFDocument.create();
+  const embedded = await pdfDoc.embedJpg(jpegBuf);
+  const { width, height } = embedded.scale(1);
+  const page = pdfDoc.addPage([width, height]);
+  page.drawImage(embedded, { x: 0, y: 0, width, height });
+  const bytes = await pdfDoc.save();
+  return Buffer.from(bytes);
 }
 
 async function convertBufferToMp3(inputBuffer, ext = 'mp4') {
@@ -303,10 +367,7 @@ async function fetchSongAudio(query) {
   const contentType = res.headers.get('content-type') || '';
   if (contentType.includes('audio/') || contentType.includes('application/octet-stream')) {
     const arrBuf = await res.arrayBuffer();
-    return {
-      title: query,
-      audioBuffer: Buffer.from(arrBuf)
-    };
+    return { title: query, audioBuffer: Buffer.from(arrBuf) };
   }
 
   const data = await res.json();
@@ -323,10 +384,167 @@ async function fetchSongAudio(query) {
   }
 
   const arrBuf = await audioRes.arrayBuffer();
+  return { title, audioBuffer: Buffer.from(arrBuf) };
+}
+
+async function fetchWeatherByCity(city) {
+  const geoUrl = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1&language=en&format=json`;
+  const geoRes = await fetch(geoUrl);
+  if (!geoRes.ok) throw new Error('Geocoding service unavailable.');
+  const geoData = await geoRes.json();
+  const place = geoData?.results?.[0];
+  if (!place) throw new Error(`City not found: "${city}".`);
+
+  const wxUrl = `https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}&current=temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code&timezone=auto`;
+  const wxRes = await fetch(wxUrl);
+  if (!wxRes.ok) throw new Error('Weather forecast service unavailable.');
+  const wxData = await wxRes.json();
+  const cur = wxData?.current;
+  if (!cur) throw new Error('No current weather data returned.');
+
   return {
-    title,
-    audioBuffer: Buffer.from(arrBuf)
+    name: [place.name, place.admin1, place.country].filter(Boolean).join(', '),
+    temp: cur.temperature_2m,
+    humidity: cur.relative_humidity_2m,
+    wind: cur.wind_speed_10m,
+    code: cur.weather_code
   };
+}
+
+async function fetchWikiSummary(topic) {
+  const url = `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(topic)}`;
+  const res = await fetch(url, {
+    headers: { 'User-Agent': 'HexaWhatsAppBot/1.6 (Hexa Web Solutions)' }
+  });
+  if (!res.ok) {
+    throw new Error(`Wikipedia summary not found for "${topic}".`);
+  }
+  const data = await res.json();
+  const extract = String(data?.extract || '').trim();
+  if (!extract) {
+    throw new Error(`No summary available for "${topic}".`);
+  }
+  return {
+    title: data.title || topic,
+    extract: extract.length > 750 ? `${extract.slice(0, 747)}...` : extract,
+    pageUrl: data?.content_urls?.desktop?.page || ''
+  };
+}
+
+async function translateText(targetLang, text) {
+  const langPair = targetLang.includes('|') ? targetLang : `en|${targetLang}`;
+  const url = `${TRANSLATE_API_URL}${TRANSLATE_API_URL.includes('?') ? '&' : '?'}q=${encodeURIComponent(text)}&langpair=${encodeURIComponent(langPair)}`;
+  const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error(`Translation request failed (${res.status}).`);
+  }
+  const data = await res.json();
+  const translated =
+    data?.responseData?.translatedText ||
+    data?.translatedText ||
+    data?.result?.translatedText ||
+    '';
+  if (!translated) {
+    throw new Error('Translation API returned an empty result.');
+  }
+  return translated;
+}
+
+function convertUnit(rawInput) {
+  const match = String(rawInput || '')
+    .trim()
+    .match(/^(-?\d+(?:\.\d+)?)\s*([a-zA-Z%]+)\s+(?:to|in)\s+([a-zA-Z%]+)$/i);
+  if (!match) {
+    throw new Error('Usage: .unit <value> <from> to <to> (e.g. .unit 10 km to mi)');
+  }
+
+  const val = Number(match[1]);
+  const from = match[2].toLowerCase();
+  const to = match[3].toLowerCase();
+  if (!Number.isFinite(val)) throw new Error('Invalid numeric value.');
+  if (from === to) return val;
+
+  // Temperature
+  const tempUnits = new Set(['c', 'f', 'k']);
+  if (tempUnits.has(from) && tempUnits.has(to)) {
+    let celsius;
+    if (from === 'c') celsius = val;
+    else if (from === 'f') celsius = ((val - 32) * 5) / 9;
+    else celsius = val - 273.15;
+
+    if (to === 'c') return Number(celsius.toFixed(4));
+    if (to === 'f') return Number(((celsius * 9) / 5 + 32).toFixed(4));
+    return Number((celsius + 273.15).toFixed(4));
+  }
+
+  // Length (base: meters)
+  const lengthToMeters = {
+    mm: 0.001,
+    cm: 0.01,
+    m: 1,
+    km: 1000,
+    in: 0.0254,
+    ft: 0.3048,
+    yd: 0.9144,
+    mi: 1609.344
+  };
+  if (from in lengthToMeters && to in lengthToMeters) {
+    const meters = val * lengthToMeters[from];
+    return Number((meters / lengthToMeters[to]).toFixed(6));
+  }
+
+  // Mass (base: grams)
+  const massToGrams = {
+    mg: 0.001,
+    g: 1,
+    kg: 1000,
+    oz: 28.349523125,
+    lb: 453.59237
+  };
+  if (from in massToGrams && to in massToGrams) {
+    const grams = val * massToGrams[from];
+    return Number((grams / massToGrams[to]).toFixed(6));
+  }
+
+  // Digital data (base: bytes)
+  const dataToBytes = {
+    b: 1,
+    kb: 1024,
+    mb: 1024 ** 2,
+    gb: 1024 ** 3,
+    tb: 1024 ** 4
+  };
+  if (from in dataToBytes && to in dataToBytes) {
+    const bytes = val * dataToBytes[from];
+    return Number((bytes / dataToBytes[to]).toFixed(6));
+  }
+
+  throw new Error(`Unsupported unit conversion from "${from}" to "${to}".`);
+}
+
+function toFancyText(input) {
+  const text = String(input || '').trim();
+  const boldUpperStart = 0x1d400;
+  const boldLowerStart = 0x1d41a;
+  const boldDigitStart = 0x1d7ce;
+
+  const mapChar = (ch) => {
+    const code = ch.charCodeAt(0);
+    if (code >= 65 && code <= 90) return String.fromCodePoint(boldUpperStart + (code - 65));
+    if (code >= 97 && code <= 122) return String.fromCodePoint(boldLowerStart + (code - 97));
+    if (code >= 48 && code <= 57) return String.fromCodePoint(boldDigitStart + (code - 48));
+    return ch;
+  };
+
+  return Array.from(text).map(mapChar).join('');
+}
+
+function formatDuration(ms) {
+  const totalSec = Math.floor(ms / 1000);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  return `${h}h ${m}m ${s}s`;
 }
 
 // Safe recursive-descent math evaluator supporting +, -, *, /, %, ^, unary +/-, and parentheses
@@ -507,16 +725,29 @@ function buildMenuMessage() {
     `🛡️ *Anti-Delete:* ${featureFlags.antidelete ? 'ON (DM & Groups)' : 'OFF'}`,
     `🏷️ *Sticker Pack:* ${stickerMeta.pack} | ${stickerMeta.author}`,
     '',
-    '📌 *General & Media Commands*',
+    '📌 *General & Text Commands*',
     `• 📜 *${PREFIX}menu* — Display command menu`,
     `• 🏓 *${PREFIX}ping* — Check bot speed & latency`,
+    `• 📊 *${PREFIX}stats* — Bot runtime, cache & toggles`,
+    `• 🔢 *${PREFIX}count <text>* — Count chars, words & lines`,
+    `• 🎲 *${PREFIX}uuid* — Generate a UUID`,
+    `• 🔐 *${PREFIX}hash <text>* — Generate SHA-256 hash`,
+    `• 🅰️ *${PREFIX}big <text>* — Render big text art`,
+    `• ✨ *${PREFIX}fancy <text>* — Stylized Unicode text`,
+    `• 🌐 *${PREFIX}translate <lang> <text>* — Translate text`,
+    `• 📏 *${PREFIX}unit <val> <from> to <to>* — Convert units`,
+    `• 🧮 *${PREFIX}calc <expr>* — Calculate math expression`,
+    `• 🌤️ *${PREFIX}weather <city>* — Current city weather`,
+    `• 📚 *${PREFIX}wiki <topic>* — Wikipedia summary`,
     `• 🔳 *${PREFIX}qr <text/url>* — Generate a QR code`,
+    '',
+    '🎨 *Media & Conversion Commands*',
     `• 🖼️ *${PREFIX}s* — Convert image to sticker`,
     `• 📸 *${PREFIX}toimg* — Convert replied sticker to image`,
+    `• ✂️ *${PREFIX}crop <ratio>* — Crop image (e.g. 1:1, 16:9)`,
+    `• 📄 *${PREFIX}img2pdf* — Convert image to PDF file`,
     `• 🎵 *${PREFIX}mp3* — Convert replied video/audio to MP3`,
     `• 🎶 *${PREFIX}song <query>* — Download song audio`,
-    `• 🅰️ *${PREFIX}big <text>* — Render big text art`,
-    `• 🧮 *${PREFIX}calc <expr>* — Calculate math expression`,
     '',
     '👥 *Group Management*',
     `• 📣 *${PREFIX}tagall [msg]* — Mention all members`,
@@ -527,6 +758,7 @@ function buildMenuMessage() {
     `• 🔄 *${PREFIX}mode public|private* — Switch bot mode`,
     `• 🎛️ *${PREFIX}feature [name on|off]* — Toggle features`,
     `• 🏷️ *${PREFIX}stickerpack <pack>|<author>* — Set sticker pack info`,
+    `• 🧹 *${PREFIX}clearcache* — Clear message & ID cache`,
     '',
     '━━━━━━━━━━━━━━━━━━━━',
     '✨ *Hexa Web Solutions*'
@@ -661,6 +893,12 @@ async function handleStickerPackCommand(msg, chatId, argText) {
   );
 }
 
+function getTargetImageMessage(msg) {
+  const quotedImg = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage?.imageMessage;
+  const directImg = msg.message?.imageMessage;
+  return quotedImg || directImg || null;
+}
+
 async function handleCommand(msg, text) {
   const chatId = msg.key.remoteJid;
   const isGroup = chatId.endsWith('@g.us');
@@ -684,6 +922,26 @@ async function handleCommand(msg, text) {
     return;
   }
 
+  if (cmd === 'clearcache') {
+    if (!featureFlags.clearcache) {
+      await sendBotMessage(chatId, { text: '⛔ Clearcache is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
+    if (!isOwner) {
+      await sendBotMessage(chatId, { text: '🔒 Only the bot owner can clear cache.' }, { quoted: msg });
+      return;
+    }
+    const cachedCount = messageCache.size;
+    messageCache.clear();
+    sentBotIds.clear();
+    await sendBotMessage(
+      chatId,
+      { text: `🧹 Cleared *${cachedCount}* cached messages and bot IDs.` },
+      { quoted: msg }
+    );
+    return;
+  }
+
   if (botMode === 'private' && !isOwner) {
     return;
   }
@@ -702,6 +960,277 @@ async function handleCommand(msg, text) {
     await sendBotMessage(chatId, { text: '🏓 *Pong!*' }, { quoted: msg });
     const latency = Date.now() - start;
     await sendBotMessage(chatId, { text: `⚡ Latency: *${latency} ms*` });
+    return;
+  }
+
+  if (cmd === 'stats') {
+    if (!featureFlags.stats) {
+      await sendBotMessage(chatId, { text: '⛔ Stats command is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
+    const rssMb = (process.memoryUsage().rss / 1024 / 1024).toFixed(1);
+    const activeFlags = Object.entries(featureFlags)
+      .filter(([, v]) => v)
+      .map(([k]) => k)
+      .join(', ');
+    await sendBotMessage(
+      chatId,
+      {
+        text: [
+          '📊 *HEXA BOT STATS*',
+          `• *Mode:* ${botMode.toUpperCase()}`,
+          `• *Uptime:* ${formatDuration(Date.now() - BOT_STARTED_AT)}`,
+          `• *Memory (RSS):* ${rssMb} MB`,
+          `• *Cached Messages:* ${messageCache.size}`,
+          `• *Enabled Features:* ${activeFlags || 'none'}`,
+          '',
+          '✨ *Hexa Web Solutions*'
+        ].join('\n')
+      },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  if (cmd === 'count') {
+    if (!featureFlags.count) {
+      await sendBotMessage(chatId, { text: '⛔ Count command is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
+    const quotedText = extractText(msg.message?.extendedTextMessage?.contextInfo?.quotedMessage);
+    const targetText = argText || quotedText;
+    if (!targetText) {
+      await sendBotMessage(chatId, { text: `🔢 Usage: *${PREFIX}count <text>*` }, { quoted: msg });
+      return;
+    }
+    const charsWithSpaces = Array.from(targetText).length;
+    const charsNoSpaces = Array.from(targetText.replace(/\s+/g, '')).length;
+    const words = targetText.split(/\s+/).filter(Boolean).length;
+    const lines = targetText.split(/\r?\n/).length;
+    await sendBotMessage(
+      chatId,
+      {
+        text: [
+          '🔢 *TEXT COUNTER*',
+          `• *Characters (with spaces):* ${charsWithSpaces}`,
+          `• *Characters (no spaces):* ${charsNoSpaces}`,
+          `• *Words:* ${words}`,
+          `• *Lines:* ${lines}`,
+          '',
+          '✨ *Hexa Web Solutions*'
+        ].join('\n')
+      },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  if (cmd === 'uuid') {
+    if (!featureFlags.uuid) {
+      await sendBotMessage(chatId, { text: '⛔ UUID command is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
+    await sendBotMessage(chatId, { text: `🎲 *UUID:* \`${crypto.randomUUID()}\`` }, { quoted: msg });
+    return;
+  }
+
+  if (cmd === 'hash') {
+    if (!featureFlags.hash) {
+      await sendBotMessage(chatId, { text: '⛔ Hash command is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
+    if (!argText) {
+      await sendBotMessage(chatId, { text: `🔐 Usage: *${PREFIX}hash <text>*` }, { quoted: msg });
+      return;
+    }
+    const digest = crypto.createHash('sha256').update(argText).digest('hex');
+    await sendBotMessage(
+      chatId,
+      { text: `🔐 *SHA-256:*\n\`${digest}\`` },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  if (cmd === 'fancy') {
+    if (!featureFlags.fancy) {
+      await sendBotMessage(chatId, { text: '⛔ Fancy command is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
+    if (!argText) {
+      await sendBotMessage(chatId, { text: `✨ Usage: *${PREFIX}fancy <text>*` }, { quoted: msg });
+      return;
+    }
+    await sendBotMessage(chatId, { text: toFancyText(argText) }, { quoted: msg });
+    return;
+  }
+
+  if (cmd === 'unit') {
+    if (!featureFlags.unit) {
+      await sendBotMessage(chatId, { text: '⛔ Unit command is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
+    try {
+      const converted = convertUnit(argText);
+      await sendBotMessage(
+        chatId,
+        { text: `📏 *Converted:* ${argText} = *${converted}*` },
+        { quoted: msg }
+      );
+    } catch (err) {
+      await sendBotMessage(chatId, { text: `⚠️ ${err?.message || 'Conversion error.'}` }, { quoted: msg });
+    }
+    return;
+  }
+
+  if (cmd === 'translate' || cmd === 'tr') {
+    if (!featureFlags.translate) {
+      await sendBotMessage(chatId, { text: '⛔ Translate command is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
+    const parts = argText.split(/\s+/);
+    const targetLang = (parts.shift() || '').toLowerCase();
+    const sourceText = parts.join(' ').trim();
+    if (!targetLang || !sourceText) {
+      await sendBotMessage(
+        chatId,
+        { text: `🌐 Usage: *${PREFIX}translate <lang> <text>* (Example: *${PREFIX}translate si Hello world*)` },
+        { quoted: msg }
+      );
+      return;
+    }
+    try {
+      const out = await translateText(targetLang, sourceText);
+      await sendBotMessage(
+        chatId,
+        { text: `🌐 *Translated (${targetLang}):*\n${out}\n\n✨ *Hexa Web Solutions*` },
+        { quoted: msg }
+      );
+    } catch (err) {
+      await sendBotMessage(chatId, { text: `⚠️ ${err?.message || 'Translation failed.'}` }, { quoted: msg });
+    }
+    return;
+  }
+
+  if (cmd === 'weather') {
+    if (!featureFlags.weather) {
+      await sendBotMessage(chatId, { text: '⛔ Weather command is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
+    if (!argText) {
+      await sendBotMessage(chatId, { text: `🌤️ Usage: *${PREFIX}weather <city>*` }, { quoted: msg });
+      return;
+    }
+    try {
+      const wx = await fetchWeatherByCity(argText);
+      await sendBotMessage(
+        chatId,
+        {
+          text: [
+            `🌤️ *Weather — ${wx.name}*`,
+            `• *Temperature:* ${wx.temp}°C`,
+            `• *Humidity:* ${wx.humidity}%`,
+            `• *Wind:* ${wx.wind} km/h`,
+            `• *Code:* ${wx.code}`,
+            '',
+            '✨ *Hexa Web Solutions*'
+          ].join('\n')
+        },
+        { quoted: msg }
+      );
+    } catch (err) {
+      await sendBotMessage(chatId, { text: `⚠️ ${err?.message || 'Weather lookup failed.'}` }, { quoted: msg });
+    }
+    return;
+  }
+
+  if (cmd === 'wiki') {
+    if (!featureFlags.wiki) {
+      await sendBotMessage(chatId, { text: '⛔ Wiki command is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
+    if (!argText) {
+      await sendBotMessage(chatId, { text: `📚 Usage: *${PREFIX}wiki <topic>*` }, { quoted: msg });
+      return;
+    }
+    try {
+      const info = await fetchWikiSummary(argText);
+      const lines = [
+        `📚 *${info.title}*`,
+        '',
+        info.extract
+      ];
+      if (info.pageUrl) lines.push('', info.pageUrl);
+      lines.push('', '✨ *Hexa Web Solutions*');
+      await sendBotMessage(chatId, { text: lines.join('\n') }, { quoted: msg });
+    } catch (err) {
+      await sendBotMessage(chatId, { text: `⚠️ ${err?.message || 'Wikipedia lookup failed.'}` }, { quoted: msg });
+    }
+    return;
+  }
+
+  if (cmd === 'crop') {
+    if (!featureFlags.crop) {
+      await sendBotMessage(chatId, { text: '⛔ Crop command is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
+    const targetImg = getTargetImageMessage(msg);
+    if (!targetImg) {
+      await sendBotMessage(
+        chatId,
+        { text: `✂️ Reply to an image or send an image with caption *${PREFIX}crop 1:1*` },
+        { quoted: msg }
+      );
+      return;
+    }
+    const ratioArg = argText || '1:1';
+    try {
+      const rawBuf = await mediaToBuffer(targetImg, 'image');
+      const croppedBuf = await cropImageToRatio(rawBuf, ratioArg);
+      await sendBotMessage(
+        chatId,
+        {
+          image: croppedBuf,
+          caption: `✂️ *Cropped (${ratioArg})*\n\n✨ *Hexa Web Solutions*`
+        },
+        { quoted: msg }
+      );
+    } catch (err) {
+      await sendBotMessage(chatId, { text: `⚠️ ${err?.message || 'Crop failed.'}` }, { quoted: msg });
+    }
+    return;
+  }
+
+  if (cmd === 'img2pdf') {
+    if (!featureFlags.img2pdf) {
+      await sendBotMessage(chatId, { text: '⛔ Img2PDF command is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
+    const targetImg = getTargetImageMessage(msg);
+    if (!targetImg) {
+      await sendBotMessage(
+        chatId,
+        { text: `📄 Reply to an image or send an image with caption *${PREFIX}img2pdf*` },
+        { quoted: msg }
+      );
+      return;
+    }
+    try {
+      const rawBuf = await mediaToBuffer(targetImg, 'image');
+      const pdfBuf = await imageBufferToPdfBuffer(rawBuf);
+      await sendBotMessage(
+        chatId,
+        {
+          document: pdfBuf,
+          mimetype: 'application/pdf',
+          fileName: 'hexa-image.pdf',
+          caption: '📄 *Converted to PDF*\n\n✨ *Hexa Web Solutions*'
+        },
+        { quoted: msg }
+      );
+    } catch (err) {
+      await sendBotMessage(chatId, { text: `⚠️ ${err?.message || 'PDF conversion failed.'}` }, { quoted: msg });
+    }
     return;
   }
 
@@ -857,9 +1386,7 @@ async function handleCommand(msg, text) {
       await sendBotMessage(chatId, { text: '⛔ Sticker command is currently *OFF*.' }, { quoted: msg });
       return;
     }
-    const quotedImg = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage?.imageMessage;
-    const directImg = msg.message?.imageMessage;
-    const targetImg = quotedImg || directImg;
+    const targetImg = getTargetImageMessage(msg);
 
     if (!targetImg) {
       await sendBotMessage(
