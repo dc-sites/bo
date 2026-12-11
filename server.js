@@ -761,7 +761,9 @@ function buildMenuMessage() {
     `• 🧹 *${PREFIX}clearcache* — Clear message & ID cache`,
     '',
     '━━━━━━━━━━━━━━━━━━━━',
-    '✨ *Hexa Web Solutions*'
+    '*👨‍💻 Developed by Dilakshana Rathnayake*',
+    '_— HEXA WEB SOLUTIONS 🇱🇰_',
+'hexasolutions.online',
   ].join('\n');
 }
 
