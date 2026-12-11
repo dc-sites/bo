@@ -1,12 +1,26 @@
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const http = require('http');
 const express = require('express');
 const { Server } = require('socket.io');
 const pino = require('pino');
 const QRCode = require('qrcode');
+const sharp = require('sharp');
+const ffmpeg = require('fluent-ffmpeg');
+const ffmpegPath = require('@ffmpeg-installer/ffmpeg').path;
 const { Boom } = require('@hapi/boom');
 const baileys = require('@whiskeysockets/baileys');
+
+ffmpeg.setFfmpegPath(ffmpegPath);
+
+let StickerFormatter = null;
+try {
+  const wsf = require('wa-sticker-formatter');
+  StickerFormatter = wsf.Sticker || wsf.default?.Sticker || null;
+} catch (_) {
+  StickerFormatter = null;
+}
 
 const makeWASocket = baileys.default || baileys.makeWASocket;
 const {
@@ -23,6 +37,7 @@ const io = new Server(server);
 
 const PORT = process.env.PORT || 3000;
 const SESSION_DIR = path.join(__dirname, 'sessions');
+const SONG_API_URL = process.env.SONG_API_URL || '';
 const PREFIX = '.';
 const MAX_CACHE_SIZE = 800;
 const MAX_SENT_IDS = 1200;
@@ -41,17 +56,27 @@ let isStarting = false;
 // 'public' = anyone can use allowed commands; 'private' = only owner (fromMe) can use commands
 let botMode = 'public';
 
+let stickerMeta = {
+  pack: 'Hexa Bot',
+  author: 'Hexa Web Solutions'
+};
+
 const featureFlags = {
   commands: true,
   antidelete: true,
   welcome: true,
   sticker: true,
+  toimg: true,
+  calc: true,
+  song: true,
+  mp3: true,
+  bigtext: true,
   qr: true,
   tagall: true,
   groupcontrol: true
 };
 
-// Keyed by `${chatId}:${msgId}` so DMs and groups never collide
+// Keyed by `${chatId}:${msgId}` so DMs and groups never collide (in-memory; resets on restart)
 const messageCache = new Map();
 
 // Tracks outgoing bot message IDs so fromMe commands do not trigger reply loops
@@ -207,18 +232,291 @@ async function mediaToBuffer(mediaObj, mediaType) {
   return Buffer.concat(chunks);
 }
 
+async function buildStickerBuffer(imgBuffer) {
+  const normalizedWebp = await sharp(imgBuffer)
+    .resize(512, 512, {
+      fit: 'contain',
+      background: { r: 0, g: 0, b: 0, alpha: 0 }
+    })
+    .webp({ quality: 85 })
+    .toBuffer();
+
+  if (StickerFormatter) {
+    try {
+      const sticker = new StickerFormatter(normalizedWebp, {
+        pack: stickerMeta.pack,
+        author: stickerMeta.author,
+        type: 'full',
+        quality: 85
+      });
+      return await sticker.toBuffer();
+    } catch (err) {
+      console.error('StickerFormatter metadata error, using sharp WebP:', err?.message || err);
+    }
+  }
+
+  return normalizedWebp;
+}
+
+async function stickerToPngBuffer(stickerBuffer) {
+  return await sharp(stickerBuffer, { animated: false })
+    .png()
+    .toBuffer();
+}
+
+async function convertBufferToMp3(inputBuffer, ext = 'mp4') {
+  const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const inPath = path.join(os.tmpdir(), `hexa-in-${stamp}.${ext}`);
+  const outPath = path.join(os.tmpdir(), `hexa-out-${stamp}.mp3`);
+
+  await fs.promises.writeFile(inPath, inputBuffer);
+
+  try {
+    await new Promise((resolve, reject) => {
+      ffmpeg(inPath)
+        .noVideo()
+        .audioCodec('libmp3lame')
+        .audioBitrate('128k')
+        .format('mp3')
+        .on('end', resolve)
+        .on('error', reject)
+        .save(outPath);
+    });
+    return await fs.promises.readFile(outPath);
+  } finally {
+    await fs.promises.unlink(inPath).catch(() => {});
+    await fs.promises.unlink(outPath).catch(() => {});
+  }
+}
+
+async function fetchSongAudio(query) {
+  if (!SONG_API_URL) {
+    throw new Error('SONG_API_URL is not configured in environment variables.');
+  }
+
+  const endpoint = `${SONG_API_URL}${SONG_API_URL.includes('?') ? '&' : '?'}q=${encodeURIComponent(query)}`;
+  const res = await fetch(endpoint);
+  if (!res.ok) {
+    throw new Error(`Song API responded with status ${res.status}.`);
+  }
+
+  const contentType = res.headers.get('content-type') || '';
+  if (contentType.includes('audio/') || contentType.includes('application/octet-stream')) {
+    const arrBuf = await res.arrayBuffer();
+    return {
+      title: query,
+      audioBuffer: Buffer.from(arrBuf)
+    };
+  }
+
+  const data = await res.json();
+  const audioUrl = data?.audioUrl || data?.downloadUrl || data?.url || data?.result?.url;
+  const title = data?.title || data?.result?.title || query;
+
+  if (!audioUrl) {
+    throw new Error('Song API did not return a downloadable audio URL.');
+  }
+
+  const audioRes = await fetch(audioUrl);
+  if (!audioRes.ok) {
+    throw new Error(`Failed to download audio file (${audioRes.status}).`);
+  }
+
+  const arrBuf = await audioRes.arrayBuffer();
+  return {
+    title,
+    audioBuffer: Buffer.from(arrBuf)
+  };
+}
+
+// Safe recursive-descent math evaluator supporting +, -, *, /, %, ^, unary +/-, and parentheses
+function evaluateMathExpression(expr) {
+  const input = String(expr || '').replace(/\s+/g, '');
+  if (!input || !/^[0-9+\-*/().%^]+$/.test(input)) {
+    throw new Error('Use numbers and operators (+, -, *, /, %, ^, parentheses) only.');
+  }
+
+  let pos = 0;
+
+  function peek() {
+    return input[pos];
+  }
+
+  function consume() {
+    return input[pos++];
+  }
+
+  function parseExpression() {
+    let value = parseTerm();
+    while (peek() === '+' || peek() === '-') {
+      const op = consume();
+      const rhs = parseTerm();
+      value = op === '+' ? value + rhs : value - rhs;
+    }
+    return value;
+  }
+
+  function parseTerm() {
+    let value = parsePower();
+    while (peek() === '*' || peek() === '/' || peek() === '%') {
+      const op = consume();
+      const rhs = parsePower();
+      if ((op === '/' || op === '%') && rhs === 0) {
+        throw new Error('Division by zero is not allowed.');
+      }
+      if (op === '*') value *= rhs;
+      else if (op === '/') value /= rhs;
+      else value %= rhs;
+    }
+    return value;
+  }
+
+  function parsePower() {
+    const base = parseUnary();
+    if (peek() === '^') {
+      consume();
+      const exp = parsePower();
+      return Math.pow(base, exp);
+    }
+    return base;
+  }
+
+  function parseUnary() {
+    if (peek() === '+') {
+      consume();
+      return parseUnary();
+    }
+    if (peek() === '-') {
+      consume();
+      return -parseUnary();
+    }
+    return parsePrimary();
+  }
+
+  function parsePrimary() {
+    if (peek() === '(') {
+      consume();
+      const val = parseExpression();
+      if (peek() !== ')') {
+        throw new Error('Missing closing parenthesis ")".');
+      }
+      consume();
+      return val;
+    }
+
+    const start = pos;
+    let dotCount = 0;
+    while (pos < input.length && (/[0-9]/.test(input[pos]) || input[pos] === '.')) {
+      if (input[pos] === '.') dotCount++;
+      pos++;
+    }
+    if (dotCount > 1 || start === pos) {
+      throw new Error(`Unexpected token near "${input.slice(pos)}".`);
+    }
+    const num = Number(input.slice(start, pos));
+    if (!Number.isFinite(num)) {
+      throw new Error('Invalid number.');
+    }
+    return num;
+  }
+
+  const result = parseExpression();
+  if (pos !== input.length || !Number.isFinite(result)) {
+    throw new Error('Invalid math expression.');
+  }
+  return result;
+}
+
+const BIG_FONT_5ROW = {
+  A: [' ███ ', '█   █', '█████', '█   █', '█   █'],
+  B: ['████ ', '█   █', '████ ', '█   █', '████ '],
+  C: [' ███ ', '█   █', '█    ', '█   █', ' ███ '],
+  D: ['████ ', '█   █', '█   █', '█   █', '████ '],
+  E: ['█████', '█    ', '████ ', '█    ', '█████'],
+  F: ['█████', '█    ', '████ ', '█    ', '█    '],
+  G: [' ███ ', '█    ', '█  ██', '█   █', ' ███ '],
+  H: ['█   █', '█   █', '█████', '█   █', '█   █'],
+  I: ['███', ' █ ', ' █ ', ' █ ', '███'],
+  J: ['  ███', '   █ ', '   █ ', '█  █ ', ' ██  '],
+  K: ['█   █', '█  █ ', '███  ', '█  █ ', '█   █'],
+  L: ['█    ', '█    ', '█    ', '█    ', '█████'],
+  M: ['█   █', '██ ██', '█ █ █', '█   █', '█   █'],
+  N: ['█   █', '██  █', '█ █ █', '█  ██', '█   █'],
+  O: [' ███ ', '█   █', '█   █', '█   █', ' ███ '],
+  P: ['████ ', '█   █', '████ ', '█    ', '█    '],
+  Q: [' ███ ', '█   █', '█ █ █', '█  █ ', ' ██ █'],
+  R: ['████ ', '█   █', '████ ', '█  █ ', '█   █'],
+  S: [' ███ ', '█    ', ' ███ ', '    █', '████ '],
+  T: ['█████', '  █  ', '  █  ', '  █  ', '  █  '],
+  U: ['█   █', '█   █', '█   █', '█   █', ' ███ '],
+  V: ['█   █', '█   █', '█   █', ' █ █ ', '  █  '],
+  W: ['█   █', '█   █', '█ █ █', '██ ██', '█   █'],
+  X: ['█   █', ' █ █ ', '  █  ', ' █ █ ', '█   █'],
+  Y: ['█   █', ' █ █ ', '  █  ', '  █  ', '  █  '],
+  Z: ['█████', '   █ ', '  █  ', ' █   ', '█████'],
+  '0': [' ███ ', '█  ██', '█ █ █', '██  █', ' ███ '],
+  '1': ['  █  ', ' ██  ', '  █  ', '  █  ', ' ███ '],
+  '2': [' ███ ', '█   █', '  ██ ', ' █   ', '█████'],
+  '3': ['████ ', '    █', ' ███ ', '    █', '████ '],
+  '4': ['█   █', '█   █', '█████', '    █', '    █'],
+  '5': ['█████', '█    ', '████ ', '    █', '████ '],
+  '6': [' ███ ', '█    ', '████ ', '█   █', ' ███ '],
+  '7': ['█████', '    █', '   █ ', '  █  ', '  █  '],
+  '8': [' ███ ', '█   █', ' ███ ', '█   █', ' ███ '],
+  '9': [' ███ ', '█   █', ' ████', '    █', ' ███ '],
+  '!': [' █ ', ' █ ', ' █ ', '   ', ' █ '],
+  '?': [' ███ ', '█   █', '  ██ ', '     ', '  █  '],
+  '.': ['   ', '   ', '   ', '   ', ' █ '],
+  ':': ['   ', ' █ ', '   ', ' █ ', '   '],
+  '-': ['     ', '     ', ' ███ ', '     ', '     '],
+  '+': ['     ', '  █  ', ' ███ ', '  █  ', '     '],
+  '/': ['    █', '   █ ', '  █  ', ' █   ', '█    '],
+  '@': [' ███ ', '█ █ █', '█ ██ ', '█    ', ' ███ '],
+  ' ': ['  ', '  ', '  ', '  ', '  ']
+};
+
+function renderBigTextArt(rawInput) {
+  const cleaned = String(rawInput || '')
+    .toUpperCase()
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 14);
+
+  if (!cleaned) {
+    return null;
+  }
+
+  const rows = ['', '', '', '', ''];
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    const glyph = BIG_FONT_5ROW[ch] || BIG_FONT_5ROW['?'];
+    const sep = i < cleaned.length - 1 ? ' ' : '';
+    for (let r = 0; r < 5; r++) {
+      rows[r] += glyph[r] + sep;
+    }
+  }
+
+  return ['```', ...rows.map((line) => line.trimEnd()), '```'].join('\n');
+}
+
 function buildMenuMessage() {
   const modeIcon = botMode === 'public' ? '🌐' : '🔒';
   return [
     '⚡ *HEXA WHATSAPP BOT* ⚡',
     `${modeIcon} *Access Mode:* ${botMode.toUpperCase()}`,
     `🛡️ *Anti-Delete:* ${featureFlags.antidelete ? 'ON (DM & Groups)' : 'OFF'}`,
+    `🏷️ *Sticker Pack:* ${stickerMeta.pack} | ${stickerMeta.author}`,
     '',
-    '📌 *General Commands*',
+    '📌 *General & Media Commands*',
     `• 📜 *${PREFIX}menu* — Display command menu`,
     `• 🏓 *${PREFIX}ping* — Check bot speed & latency`,
     `• 🔳 *${PREFIX}qr <text/url>* — Generate a QR code`,
     `• 🖼️ *${PREFIX}s* — Convert image to sticker`,
+    `• 📸 *${PREFIX}toimg* — Convert replied sticker to image`,
+    `• 🎵 *${PREFIX}mp3* — Convert replied video/audio to MP3`,
+    `• 🎶 *${PREFIX}song <query>* — Download song audio`,
+    `• 🅰️ *${PREFIX}big <text>* — Render big text art`,
+    `• 🧮 *${PREFIX}calc <expr>* — Calculate math expression`,
     '',
     '👥 *Group Management*',
     `• 📣 *${PREFIX}tagall [msg]* — Mention all members`,
@@ -228,6 +526,7 @@ function buildMenuMessage() {
     '⚙️ *Owner Controls*',
     `• 🔄 *${PREFIX}mode public|private* — Switch bot mode`,
     `• 🎛️ *${PREFIX}feature [name on|off]* — Toggle features`,
+    `• 🏷️ *${PREFIX}stickerpack <pack>|<author>* — Set sticker pack info`,
     '',
     '━━━━━━━━━━━━━━━━━━━━',
     '✨ *Hexa Web Solutions*'
@@ -329,6 +628,39 @@ async function handleFeatureCommand(msg, chatId, argText) {
   );
 }
 
+async function handleStickerPackCommand(msg, chatId, argText) {
+  if (!msg.key?.fromMe) {
+    await sendBotMessage(
+      chatId,
+      { text: '🔒 Only the bot owner can update sticker pack metadata.' },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  if (!argText) {
+    await sendBotMessage(
+      chatId,
+      {
+        text: `🏷️ Current pack: *${stickerMeta.pack}* | Author: *${stickerMeta.author}*\nUsage: *${PREFIX}stickerpack <pack>|<author>*`
+      },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  const [rawPack, rawAuthor] = argText.split('|');
+  const nextPack = (rawPack || '').trim() || stickerMeta.pack;
+  const nextAuthor = (rawAuthor || '').trim() || stickerMeta.author;
+
+  stickerMeta = { pack: nextPack, author: nextAuthor };
+  await sendBotMessage(
+    chatId,
+    { text: `✅ Sticker pack updated:\n• *Pack:* ${stickerMeta.pack}\n• *Author:* ${stickerMeta.author}` },
+    { quoted: msg }
+  );
+}
+
 async function handleCommand(msg, text) {
   const chatId = msg.key.remoteJid;
   const isGroup = chatId.endsWith('@g.us');
@@ -344,6 +676,11 @@ async function handleCommand(msg, text) {
 
   if (cmd === 'feature' || cmd === 'toggle') {
     await handleFeatureCommand(msg, chatId, argText);
+    return;
+  }
+
+  if (cmd === 'stickerpack' || cmd === 'pack') {
+    await handleStickerPackCommand(msg, chatId, argText);
     return;
   }
 
@@ -365,6 +702,135 @@ async function handleCommand(msg, text) {
     await sendBotMessage(chatId, { text: '🏓 *Pong!*' }, { quoted: msg });
     const latency = Date.now() - start;
     await sendBotMessage(chatId, { text: `⚡ Latency: *${latency} ms*` });
+    return;
+  }
+
+  if (cmd === 'calc' || cmd === 'math') {
+    if (!featureFlags.calc) {
+      await sendBotMessage(chatId, { text: '⛔ Calc command is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
+    if (!argText) {
+      await sendBotMessage(
+        chatId,
+        { text: `🧮 Usage: *${PREFIX}calc <expression>* (Example: *${PREFIX}calc (25 + 15) * 2*)` },
+        { quoted: msg }
+      );
+      return;
+    }
+    try {
+      const answer = evaluateMathExpression(argText);
+      await sendBotMessage(
+        chatId,
+        { text: `🧮 *Result:* \`${argText}\` = *${answer}*` },
+        { quoted: msg }
+      );
+    } catch (err) {
+      await sendBotMessage(
+        chatId,
+        { text: `⚠️ ${err?.message || 'Could not calculate expression.'}` },
+        { quoted: msg }
+      );
+    }
+    return;
+  }
+
+  if (cmd === 'big' || cmd === 'art' || cmd === 'bigtext') {
+    if (!featureFlags.bigtext) {
+      await sendBotMessage(chatId, { text: '⛔ Big text command is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
+    if (!argText) {
+      await sendBotMessage(
+        chatId,
+        { text: `🅰️ Usage: *${PREFIX}big <short text>* (Example: *${PREFIX}big HEXA*)` },
+        { quoted: msg }
+      );
+      return;
+    }
+    const artBlock = renderBigTextArt(argText);
+    await sendBotMessage(
+      chatId,
+      { text: `${artBlock}\n\n✨ *Hexa Web Solutions*` },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  if (cmd === 'mp3' || cmd === 'toaudio') {
+    if (!featureFlags.mp3) {
+      await sendBotMessage(chatId, { text: '⛔ MP3 converter is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
+
+    const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+    const videoMsg = quoted?.videoMessage || msg.message?.videoMessage;
+    const audioMsg = quoted?.audioMessage || msg.message?.audioMessage;
+
+    if (!videoMsg && !audioMsg) {
+      await sendBotMessage(
+        chatId,
+        { text: `🎵 Reply to a video, voice note, or audio file with *${PREFIX}mp3*.` },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    await sendBotMessage(chatId, { text: '🔄 Converting to MP3...' }, { quoted: msg });
+
+    const isVideo = Boolean(videoMsg);
+    const mediaObj = isVideo ? videoMsg : audioMsg;
+    const rawBuf = await mediaToBuffer(mediaObj, isVideo ? 'video' : 'audio');
+    const mp3Buf = await convertBufferToMp3(rawBuf, isVideo ? 'mp4' : 'ogg');
+
+    await sendBotMessage(
+      chatId,
+      {
+        audio: mp3Buf,
+        mimetype: 'audio/mpeg',
+        ptt: false
+      },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  if (cmd === 'song') {
+    if (!featureFlags.song) {
+      await sendBotMessage(chatId, { text: '⛔ Song downloader is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
+
+    if (!argText) {
+      await sendBotMessage(
+        chatId,
+        { text: `🎶 Usage: *${PREFIX}song <song name or link>*` },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    await sendBotMessage(chatId, { text: `🎶 Searching for *${argText}*...` }, { quoted: msg });
+
+    try {
+      const { title, audioBuffer } = await fetchSongAudio(argText);
+      await sendBotMessage(chatId, { text: `⬇️ Sending: *${title}*\n\n✨ *Hexa Web Solutions*` });
+      await sendBotMessage(
+        chatId,
+        {
+          audio: audioBuffer,
+          mimetype: 'audio/mpeg',
+          ptt: false
+        },
+        { quoted: msg }
+      );
+    } catch (err) {
+      await sendBotMessage(
+        chatId,
+        { text: `⚠️ Could not download song: ${err?.message || 'Unknown error'}` },
+        { quoted: msg }
+      );
+    }
     return;
   }
 
@@ -405,7 +871,39 @@ async function handleCommand(msg, text) {
     }
 
     const imgBuffer = await mediaToBuffer(targetImg, 'image');
-    await sendBotMessage(chatId, { sticker: imgBuffer }, { quoted: msg });
+    const stickerBuffer = await buildStickerBuffer(imgBuffer);
+    await sendBotMessage(chatId, { sticker: stickerBuffer }, { quoted: msg });
+    return;
+  }
+
+  if (cmd === 'toimg' || cmd === 'toimage') {
+    if (!featureFlags.toimg) {
+      await sendBotMessage(chatId, { text: '⛔ Toimg command is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
+    const quotedSticker = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage?.stickerMessage;
+    const directSticker = msg.message?.stickerMessage;
+    const targetSticker = quotedSticker || directSticker;
+
+    if (!targetSticker) {
+      await sendBotMessage(
+        chatId,
+        { text: `📸 Reply to a sticker with *${PREFIX}toimg* to convert it to an image.` },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    const stickerBuf = await mediaToBuffer(targetSticker, 'sticker');
+    const pngBuf = await stickerToPngBuffer(stickerBuf);
+    await sendBotMessage(
+      chatId,
+      {
+        image: pngBuf,
+        caption: '📸 *Converted to Image*\n\n✨ *Hexa Web Solutions*'
+      },
+      { quoted: msg }
+    );
     return;
   }
 
