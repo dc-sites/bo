@@ -13,6 +13,7 @@ const { PDFDocument, StandardFonts, rgb } = require('pdf-lib');
 const ffmpeg = require('fluent-ffmpeg');
 const ffmpegPath = require('@ffmpeg-installer/ffmpeg').path;
 const { Boom } = require('@hapi/boom');
+const { MongoClient } = require('mongodb');
 const baileys = require('@whiskeysockets/baileys');
 
 ffmpeg.setFfmpegPath(ffmpegPath);
@@ -31,6 +32,8 @@ const {
   DisconnectReason,
   fetchLatestBaileysVersion,
   downloadContentFromMessage,
+  initAuthCreds,
+  BufferJSON,
   delay
 } = baileys;
 
@@ -39,19 +42,19 @@ const server = http.createServer(app);
 const io = new Server(server);
 
 const PORT = process.env.PORT || 3000;
+const MONGODB_URI = process.env.MONGODB_URI || '';
 const SESSION_DIR = path.join(__dirname, 'sessions');
 const SONG_API_URL = process.env.SONG_API_URL || '';
 const TRANSLATE_API_URL =
   process.env.TRANSLATE_API_URL ||
   'https://api.mymemory.translated.net/get?q=Hello World!&langpair=en|it';
 const BOT_STARTED_AT = Date.now();
-const BOT_VERSION = '1.7.0';
+const BOT_VERSION = '2.0.0';
 const PREFIX = '.';
 const MAX_CACHE_SIZE = 250;
 const MAX_SENT_IDS = 600;
 const MAX_LOG_LINES = 40;
 
-// In-memory ring buffer for .logs
 const recentLogs = [];
 function pushLog(level, args) {
   const line = `[${new Date().toISOString()}] [${level}] ${args
@@ -86,10 +89,92 @@ app.get('/health', (req, res) => {
     version: BOT_VERSION,
     botStatus,
     botMode,
+    cloudSession: Boolean(MONGODB_URI),
     uptimeSec: Math.floor((Date.now() - BOT_STARTED_AT) / 1000),
     cachedMessages: messageCache.size
   });
 });
+
+// --- Cloud MongoDB Auth State Adapter (Survives Render Shutdowns) ---
+let mongoClient = null;
+let authCollection = null;
+
+async function getAuthCollection() {
+  if (!MONGODB_URI) return null;
+  if (authCollection) return authCollection;
+  mongoClient = new MongoClient(MONGODB_URI);
+  await mongoClient.connect();
+  const db = mongoClient.db('hexa_whatsapp_bot');
+  authCollection = db.collection('baileys_auth');
+  return authCollection;
+}
+
+async function useMongoAuthState() {
+  const col = await getAuthCollection();
+  if (!col) {
+    return useMultiFileAuthState(SESSION_DIR);
+  }
+
+  const readData = async (id) => {
+    const doc = await col.findOne({ _id: id });
+    if (!doc || !doc.data) return null;
+    return JSON.parse(doc.data, BufferJSON.reviver);
+  };
+
+  const writeData = async (id, value) => {
+    const serialized = JSON.stringify(value, BufferJSON.replacer);
+    await col.updateOne({ _id: id }, { $set: { data: serialized } }, { upsert: true });
+  };
+
+  const removeData = async (id) => {
+    await col.deleteOne({ _id: id });
+  };
+
+  const creds = (await readData('creds')) || initAuthCreds();
+
+  return {
+    state: {
+      creds,
+      keys: {
+        get: async (type, ids) => {
+          const data = {};
+          await Promise.all(
+            ids.map(async (id) => {
+              let value = await readData(`${type}-${id}`);
+              if (type === 'app-state-sync-key' && value) {
+                value = baileys.proto.Message.AppStateSyncKeyData.fromObject(value);
+              }
+              data[id] = value;
+            })
+          );
+          return data;
+        },
+        set: async (data) => {
+          const tasks = [];
+          for (const category in data) {
+            for (const id in data[category]) {
+              const value = data[category][id];
+              const key = `${category}-${id}`;
+              tasks.push(value ? writeData(key, value) : removeData(key));
+            }
+          }
+          await Promise.all(tasks);
+        }
+      }
+    },
+    saveCreds: () => writeData('creds', creds)
+  };
+}
+
+async function clearSavedAuth() {
+  if (MONGODB_URI) {
+    const col = await getAuthCollection();
+    if (col) await col.deleteMany({});
+  }
+  if (fs.existsSync(SESSION_DIR)) {
+    fs.rmSync(SESSION_DIR, { recursive: true, force: true });
+  }
+}
 
 let sock = null;
 let botStatus = 'disconnected';
@@ -140,13 +225,8 @@ const featureFlags = {
   groupcontrol: true
 };
 
-// Keyed by `${chatId}:${msgId}` so DMs and groups never collide (in-memory; resets on restart)
 const messageCache = new Map();
-
-// Tracks outgoing bot message IDs so fromMe commands do not trigger reply loops
 const sentBotIds = new Set();
-
-// Active Pomodoro timers keyed by `${chatId}:${senderJid}`
 const activePomodoros = new Map();
 
 function getCacheKey(chatId, msgId) {
@@ -229,6 +309,44 @@ function scheduleReconnect(delayMs = 2500) {
   }, delayMs);
 }
 
+// Soft restart: reconnects WhatsApp socket using saved cloud session (NO QR needed)
+async function softRestartBot() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  if (sock) {
+    try {
+      sock.ev.removeAllListeners();
+      sock.end(undefined);
+    } catch (_) {}
+    sock = null;
+  }
+  setStatus('connecting', 'Restarting WhatsApp socket with saved session...');
+  await startBot();
+}
+
+// Full reset: wipes saved session (requires new QR/pairing)
+async function resetSession() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  if (sock) {
+    try {
+      sock.ev.removeAllListeners();
+      sock.end(undefined);
+    } catch (_) {}
+    sock = null;
+  }
+  latestQrDataUrl = null;
+  sentBotIds.clear();
+  messageCache.clear();
+  await clearSavedAuth();
+  setStatus('disconnected', 'Saved session deleted. Starting fresh connection...');
+  await startBot();
+}
+
 async function requestPairingSafe(rawNumber, retries = 3) {
   const cleanNumber = String(rawNumber || '').replace(/\D/g, '');
   if (!cleanNumber) {
@@ -267,28 +385,6 @@ async function requestPairingSafe(rawNumber, retries = 3) {
       }
     }
   }
-}
-
-async function resetSession() {
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-  }
-  if (sock) {
-    try {
-      sock.ev.removeAllListeners();
-      sock.end(undefined);
-    } catch (_) {}
-    sock = null;
-  }
-  latestQrDataUrl = null;
-  sentBotIds.clear();
-  messageCache.clear();
-  if (fs.existsSync(SESSION_DIR)) {
-    fs.rmSync(SESSION_DIR, { recursive: true, force: true });
-  }
-  setStatus('disconnected', 'Session cleared. Starting fresh connection...');
-  await startBot();
 }
 
 function unwrapInnerMessage(message) {
@@ -454,7 +550,7 @@ async function imageBufferToPdfBuffer(imgBuffer) {
 
 async function buildInvoicePdfBuffer({ client, item, amount, invoiceNo }) {
   const pdfDoc = await PDFDocument.create();
-  const page = pdfDoc.addPage([595, 842]); // A4
+  const page = pdfDoc.addPage([595, 842]);
   const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
   const fontRegular = await pdfDoc.embedFont(StandardFonts.Helvetica);
 
@@ -645,7 +741,7 @@ async function fetchYoutubeInfo(ytUrl) {
 async function fetchWikiSummary(topic) {
   const url = `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(topic)}`;
   const res = await fetch(url, {
-    headers: { 'User-Agent': 'HexaWhatsAppBot/1.7 (Hexa Web Solutions)' }
+    headers: { 'User-Agent': 'HexaWhatsAppBot/2.0 (Hexa Web Solutions)' }
   });
   if (!res.ok) {
     throw new Error(`Wikipedia summary not found for "${topic}".`);
@@ -708,14 +804,8 @@ function convertUnit(rawInput) {
   }
 
   const lengthToMeters = {
-    mm: 0.001,
-    cm: 0.01,
-    m: 1,
-    km: 1000,
-    in: 0.0254,
-    ft: 0.3048,
-    yd: 0.9144,
-    mi: 1609.344
+    mm: 0.001, cm: 0.01, m: 1, km: 1000,
+    in: 0.0254, ft: 0.3048, yd: 0.9144, mi: 1609.344
   };
   if (from in lengthToMeters && to in lengthToMeters) {
     const meters = val * lengthToMeters[from];
@@ -723,11 +813,7 @@ function convertUnit(rawInput) {
   }
 
   const massToGrams = {
-    mg: 0.001,
-    g: 1,
-    kg: 1000,
-    oz: 28.349523125,
-    lb: 453.59237
+    mg: 0.001, g: 1, kg: 1000, oz: 28.349523125, lb: 453.59237
   };
   if (from in massToGrams && to in massToGrams) {
     const grams = val * massToGrams[from];
@@ -735,11 +821,7 @@ function convertUnit(rawInput) {
   }
 
   const dataToBytes = {
-    b: 1,
-    kb: 1024,
-    mb: 1024 ** 2,
-    gb: 1024 ** 3,
-    tb: 1024 ** 4
+    b: 1, kb: 1024, mb: 1024 ** 2, gb: 1024 ** 3, tb: 1024 ** 4
   };
   if (from in dataToBytes && to in dataToBytes) {
     const bytes = val * dataToBytes[from];
@@ -774,7 +856,6 @@ function formatDuration(ms) {
   return `${h}h ${m}m ${s}s`;
 }
 
-// Safe recursive-descent math evaluator supporting +, -, *, /, %, ^, unary +/-, and parentheses
 function evaluateMathExpression(expr) {
   const input = String(expr || '').replace(/\s+/g, '');
   if (!input || !/^[0-9+\-*/().%^]+$/.test(input)) {
@@ -782,14 +863,8 @@ function evaluateMathExpression(expr) {
   }
 
   let pos = 0;
-
-  function peek() {
-    return input[pos];
-  }
-
-  function consume() {
-    return input[pos++];
-  }
+  const peek = () => input[pos];
+  const consume = () => input[pos++];
 
   function parseExpression() {
     let value = parseTerm();
@@ -827,14 +902,8 @@ function evaluateMathExpression(expr) {
   }
 
   function parseUnary() {
-    if (peek() === '+') {
-      consume();
-      return parseUnary();
-    }
-    if (peek() === '-') {
-      consume();
-      return -parseUnary();
-    }
+    if (peek() === '+') { consume(); return parseUnary(); }
+    if (peek() === '-') { consume(); return -parseUnary(); }
     return parsePrimary();
   }
 
@@ -842,13 +911,10 @@ function evaluateMathExpression(expr) {
     if (peek() === '(') {
       consume();
       const val = parseExpression();
-      if (peek() !== ')') {
-        throw new Error('Missing closing parenthesis ")".');
-      }
+      if (peek() !== ')') throw new Error('Missing closing parenthesis ")".');
       consume();
       return val;
     }
-
     const start = pos;
     let dotCount = 0;
     while (pos < input.length && (/[0-9]/.test(input[pos]) || input[pos] === '.')) {
@@ -859,9 +925,7 @@ function evaluateMathExpression(expr) {
       throw new Error(`Unexpected token near "${input.slice(pos)}".`);
     }
     const num = Number(input.slice(start, pos));
-    if (!Number.isFinite(num)) {
-      throw new Error('Invalid number.');
-    }
+    if (!Number.isFinite(num)) throw new Error('Invalid number.');
     return num;
   }
 
@@ -927,9 +991,7 @@ function renderBigTextArt(rawInput) {
     .trim()
     .slice(0, 14);
 
-  if (!cleaned) {
-    return null;
-  }
+  if (!cleaned) return null;
 
   const rows = ['', '', '', '', ''];
   for (let i = 0; i < cleaned.length; i++) {
@@ -949,6 +1011,7 @@ function buildMenuMessage() {
   return [
     '⚡ *HEXA WHATSAPP BOT* ⚡',
     `${modeIcon} *Access Mode:* ${botMode.toUpperCase()}`,
+    `☁️ *Cloud Session:* ${MONGODB_URI ? 'ACTIVE' : 'LOCAL'}`,
     `🛡️ *Anti-Delete:* ${featureFlags.antidelete ? 'ON (DM & Groups)' : 'OFF'}`,
     `👁️ *Auto-Status:* ${featureFlags.autostatus ? 'ON' : 'OFF'}`,
     `🏷️ *Sticker Pack:* ${stickerMeta.pack} | ${stickerMeta.author}`,
@@ -999,7 +1062,7 @@ function buildMenuMessage() {
     `• 🏷️ *${PREFIX}stickerpack <pack>|<author>* — Set sticker pack info`,
     `• 🧹 *${PREFIX}clearcache* — Clear message & ID cache`,
     `• 📋 *${PREFIX}logs* — View recent runtime logs`,
-    `• 🔁 *${PREFIX}restart* — Restart bot process`,
+    `• 🔁 *${PREFIX}restart* — Reconnect bot (keeps session)`,
     '',
     '━━━━━━━━━━━━━━━━━━━━',
     '*👨‍💻 Developed by Dilakshana Rathnayake*',
@@ -1010,54 +1073,27 @@ function buildMenuMessage() {
 
 async function handleModeCommand(msg, chatId, argText) {
   if (!msg.key?.fromMe) {
-    await sendBotMessage(
-      chatId,
-      { text: '🔒 Only the bot owner can change *public* or *private* mode.' },
-      { quoted: msg }
-    );
+    await sendBotMessage(chatId, { text: '🔒 Only the bot owner can change *public* or *private* mode.' }, { quoted: msg });
     return;
   }
-
   const nextMode = argText.toLowerCase();
   if (!nextMode) {
-    await sendBotMessage(
-      chatId,
-      {
-        text: `🌐 Current mode: *${botMode.toUpperCase()}*\nUsage: *${PREFIX}mode public* or *${PREFIX}mode private*`
-      },
-      { quoted: msg }
-    );
+    await sendBotMessage(chatId, { text: `🌐 Current mode: *${botMode.toUpperCase()}*\nUsage: *${PREFIX}mode public* or *${PREFIX}mode private*` }, { quoted: msg });
     return;
   }
-
   if (nextMode !== 'public' && nextMode !== 'private') {
-    await sendBotMessage(
-      chatId,
-      { text: `⚠️ Invalid mode. Use *${PREFIX}mode public* or *${PREFIX}mode private*.` },
-      { quoted: msg }
-    );
+    await sendBotMessage(chatId, { text: `⚠️ Invalid mode. Use *${PREFIX}mode public* or *${PREFIX}mode private*.` }, { quoted: msg });
     return;
   }
-
   botMode = nextMode;
-  const icon = botMode === 'public' ? '🌐' : '🔒';
-  await sendBotMessage(
-    chatId,
-    { text: `${icon} Bot mode switched to *${botMode.toUpperCase()}*.` },
-    { quoted: msg }
-  );
+  await sendBotMessage(chatId, { text: `${botMode === 'public' ? '🌐' : '🔒'} Bot mode switched to *${botMode.toUpperCase()}*.` }, { quoted: msg });
 }
 
 async function handleFeatureCommand(msg, chatId, argText) {
   if (!msg.key?.fromMe) {
-    await sendBotMessage(
-      chatId,
-      { text: '🔒 Only the bot owner can change feature toggles.' },
-      { quoted: msg }
-    );
+    await sendBotMessage(chatId, { text: '🔒 Only the bot owner can change feature toggles.' }, { quoted: msg });
     return;
   }
-
   const parts = argText.split(/\s+/).filter(Boolean);
   const targetName = (parts[0] || '').toLowerCase();
   const targetMode = (parts[1] || '').toLowerCase();
@@ -1066,74 +1102,33 @@ async function handleFeatureCommand(msg, chatId, argText) {
     const lines = Object.entries(featureFlags).map(
       ([name, enabled]) => `• ${enabled ? '✅' : '⛔'} *${name}*: *${enabled ? 'ON' : 'OFF'}*`
     );
-    await sendBotMessage(
-      chatId,
-      {
-        text: [
-          '🎛️ *HEXA BOT — FEATURE TOGGLES*',
-          '',
-          ...lines,
-          '',
-          `Usage: *${PREFIX}feature <name> on|off*`,
-          '',
-          '✨ *Hexa Web Solutions*'
-        ].join('\n')
-      },
-      { quoted: msg }
-    );
+    await sendBotMessage(chatId, { text: ['🎛️ *HEXA BOT — FEATURE TOGGLES*', '', ...lines, '', `Usage: *${PREFIX}feature <name> on|off*`].join('\n') }, { quoted: msg });
     return;
   }
 
   const result = setFeatureFlag(targetName, targetMode);
   if (result === null) {
-    await sendBotMessage(
-      chatId,
-      {
-        text: `⚠️ Invalid feature or mode. Features: *${Object.keys(featureFlags).join(', ')}*.\nUsage: *${PREFIX}feature <name> on|off*`
-      },
-      { quoted: msg }
-    );
+    await sendBotMessage(chatId, { text: `⚠️ Invalid feature or mode. Features: *${Object.keys(featureFlags).join(', ')}*.` }, { quoted: msg });
     return;
   }
-
-  await sendBotMessage(
-    chatId,
-    { text: `${result ? '✅' : '⛔'} Feature *${targetName}* is now *${result ? 'ON' : 'OFF'}*.` },
-    { quoted: msg }
-  );
+  await sendBotMessage(chatId, { text: `${result ? '✅' : '⛔'} Feature *${targetName}* is now *${result ? 'ON' : 'OFF'}*.` }, { quoted: msg });
 }
 
 async function handleStickerPackCommand(msg, chatId, argText) {
   if (!msg.key?.fromMe) {
-    await sendBotMessage(
-      chatId,
-      { text: '🔒 Only the bot owner can update sticker pack metadata.' },
-      { quoted: msg }
-    );
+    await sendBotMessage(chatId, { text: '🔒 Only the bot owner can update sticker pack metadata.' }, { quoted: msg });
     return;
   }
-
   if (!argText) {
-    await sendBotMessage(
-      chatId,
-      {
-        text: `🏷️ Current pack: *${stickerMeta.pack}* | Author: *${stickerMeta.author}*\nUsage: *${PREFIX}stickerpack <pack>|<author>*`
-      },
-      { quoted: msg }
-    );
+    await sendBotMessage(chatId, { text: `🏷️ Current pack: *${stickerMeta.pack}* | Author: *${stickerMeta.author}*\nUsage: *${PREFIX}stickerpack <pack>|<author>*` }, { quoted: msg });
     return;
   }
-
   const [rawPack, rawAuthor] = argText.split('|');
-  const nextPack = (rawPack || '').trim() || stickerMeta.pack;
-  const nextAuthor = (rawAuthor || '').trim() || stickerMeta.author;
-
-  stickerMeta = { pack: nextPack, author: nextAuthor };
-  await sendBotMessage(
-    chatId,
-    { text: `✅ Sticker pack updated:\n• *Pack:* ${stickerMeta.pack}\n• *Author:* ${stickerMeta.author}` },
-    { quoted: msg }
-  );
+  stickerMeta = {
+    pack: (rawPack || '').trim() || stickerMeta.pack,
+    author: (rawAuthor || '').trim() || stickerMeta.author
+  };
+  await sendBotMessage(chatId, { text: `✅ Sticker pack updated:\n• *Pack:* ${stickerMeta.pack}\n• *Author:* ${stickerMeta.author}` }, { quoted: msg });
 }
 
 function getQuotedMessage(msg) {
@@ -1156,20 +1151,9 @@ async function handleCommand(msg, text) {
   const cmd = (rawArgs.shift() || '').toLowerCase();
   const argText = rawArgs.join(' ').trim();
 
-  if (cmd === 'mode') {
-    await handleModeCommand(msg, chatId, argText);
-    return;
-  }
-
-  if (cmd === 'feature' || cmd === 'toggle') {
-    await handleFeatureCommand(msg, chatId, argText);
-    return;
-  }
-
-  if (cmd === 'stickerpack' || cmd === 'pack') {
-    await handleStickerPackCommand(msg, chatId, argText);
-    return;
-  }
+  if (cmd === 'mode') { await handleModeCommand(msg, chatId, argText); return; }
+  if (cmd === 'feature' || cmd === 'toggle') { await handleFeatureCommand(msg, chatId, argText); return; }
+  if (cmd === 'stickerpack' || cmd === 'pack') { await handleStickerPackCommand(msg, chatId, argText); return; }
 
   if (cmd === 'autostatus') {
     if (!isOwner) {
@@ -1178,21 +1162,11 @@ async function handleCommand(msg, text) {
     }
     const mode = argText.toLowerCase();
     if (mode !== 'on' && mode !== 'off') {
-      await sendBotMessage(
-        chatId,
-        {
-          text: `👁️ Auto-Status View is currently *${featureFlags.autostatus ? 'ON' : 'OFF'}*.\nUsage: *${PREFIX}autostatus on* or *${PREFIX}autostatus off*`
-        },
-        { quoted: msg }
-      );
+      await sendBotMessage(chatId, { text: `👁️ Auto-Status View is currently *${featureFlags.autostatus ? 'ON' : 'OFF'}*.\nUsage: *${PREFIX}autostatus on* or *${PREFIX}autostatus off*` }, { quoted: msg });
       return;
     }
     featureFlags.autostatus = mode === 'on';
-    await sendBotMessage(
-      chatId,
-      { text: `${featureFlags.autostatus ? '✅' : '⛔'} Auto-Status View is now *${featureFlags.autostatus ? 'ON' : 'OFF'}*.` },
-      { quoted: msg }
-    );
+    await sendBotMessage(chatId, { text: `${featureFlags.autostatus ? '✅' : '⛔'} Auto-Status View is now *${featureFlags.autostatus ? 'ON' : 'OFF'}*.` }, { quoted: msg });
     return;
   }
 
@@ -1202,11 +1176,7 @@ async function handleCommand(msg, text) {
       return;
     }
     const dump = recentLogs.slice(-20).join('\n') || 'No logs recorded yet.';
-    await sendBotMessage(
-      chatId,
-      { text: `📋 *RECENT BOT LOGS*\n\n\`\`\`\n${dump.slice(-3200)}\n\`\`\`` },
-      { quoted: msg }
-    );
+    await sendBotMessage(chatId, { text: `📋 *RECENT BOT LOGS*\n\n\`\`\`\n${dump.slice(-3200)}\n\`\`\`` }, { quoted: msg });
     return;
   }
 
@@ -1215,40 +1185,23 @@ async function handleCommand(msg, text) {
       await sendBotMessage(chatId, { text: '🔒 Only the bot owner can restart the bot.' }, { quoted: msg });
       return;
     }
-    await sendBotMessage(chatId, { text: '🔁 Restarting Hexa WhatsApp Bot...' }, { quoted: msg });
-    setTimeout(() => {
-      process.exit(0);
-    }, 1000);
+    await sendBotMessage(chatId, { text: '🔁 Reconnecting Hexa WhatsApp Bot using saved session...' }, { quoted: msg });
+    await softRestartBot();
     return;
   }
 
   if (cmd === 'clearcache') {
-    if (!featureFlags.clearcache) {
-      await sendBotMessage(chatId, { text: '⛔ Clearcache is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
-    if (!isOwner) {
-      await sendBotMessage(chatId, { text: '🔒 Only the bot owner can clear cache.' }, { quoted: msg });
-      return;
-    }
+    if (!featureFlags.clearcache) { await sendBotMessage(chatId, { text: '⛔ Clearcache is currently *OFF*.' }, { quoted: msg }); return; }
+    if (!isOwner) { await sendBotMessage(chatId, { text: '🔒 Only the bot owner can clear cache.' }, { quoted: msg }); return; }
     const cachedCount = messageCache.size;
     messageCache.clear();
     sentBotIds.clear();
-    await sendBotMessage(
-      chatId,
-      { text: `🧹 Cleared *${cachedCount}* cached messages and bot IDs.` },
-      { quoted: msg }
-    );
+    await sendBotMessage(chatId, { text: `🧹 Cleared *${cachedCount}* cached messages and bot IDs.` }, { quoted: msg });
     return;
   }
 
-  if (botMode === 'private' && !isOwner) {
-    return;
-  }
-
-  if (!featureFlags.commands && !isOwner) {
-    return;
-  }
+  if (botMode === 'private' && !isOwner) return;
+  if (!featureFlags.commands && !isOwner) return;
 
   if (cmd === 'menu' || cmd === 'help') {
     await sendBotMessage(chatId, { text: buildMenuMessage() }, { quoted: msg });
@@ -1257,25 +1210,21 @@ async function handleCommand(msg, text) {
 
   if (cmd === 'about') {
     const rssMb = (process.memoryUsage().rss / 1024 / 1024).toFixed(1);
-    await sendBotMessage(
-      chatId,
-      {
-        text: [
-          '⚡ *ABOUT HEXA WHATSAPP BOT* ⚡',
-          '',
-          `• *Version:* v${BOT_VERSION}`,
-          `• *Mode:* ${botMode.toUpperCase()}`,
-          `• *Uptime:* ${formatDuration(Date.now() - BOT_STARTED_AT)}`,
-          `• *Memory Usage:* ${rssMb} MB`,
-          '• *Engine:* Node.js + Express + Socket.IO + Baileys',
-          '',
-          '*👨‍💻 Developer:* Dilakshana Rathnayake',
-          '*🏢 Organization:* Hexa Web Solutions 🇱🇰',
-          '*🌐 Website:* https://hexasolutions.online'
-        ].join('\n')
-      },
-      { quoted: msg }
-    );
+    await sendBotMessage(chatId, {
+      text: [
+        '⚡ *ABOUT HEXA WHATSAPP BOT* ⚡',
+        '',
+        `• *Version:* v${BOT_VERSION}`,
+        `• *Cloud Session:* ${MONGODB_URI ? 'MongoDB Atlas (Persistent)' : 'Local Disk'}`,
+        `• *Mode:* ${botMode.toUpperCase()}`,
+        `• *Uptime:* ${formatDuration(Date.now() - BOT_STARTED_AT)}`,
+        `• *Memory Usage:* ${rssMb} MB`,
+        '',
+        '*👨‍💻 Developer:* Dilakshana Rathnayake',
+        '*🏢 Organization:* Hexa Web Solutions 🇱🇰',
+        '*🌐 Website:* https://hexasolutions.online'
+      ].join('\n')
+    }, { quoted: msg });
     return;
   }
 
@@ -1288,47 +1237,30 @@ async function handleCommand(msg, text) {
   }
 
   if (cmd === 'stats') {
-    if (!featureFlags.stats) {
-      await sendBotMessage(chatId, { text: '⛔ Stats command is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
+    if (!featureFlags.stats) { await sendBotMessage(chatId, { text: '⛔ Stats command is currently *OFF*.' }, { quoted: msg }); return; }
     const rssMb = (process.memoryUsage().rss / 1024 / 1024).toFixed(1);
-    const activeFlags = Object.entries(featureFlags)
-      .filter(([, v]) => v)
-      .map(([k]) => k)
-      .join(', ');
-    await sendBotMessage(
-      chatId,
-      {
-        text: [
-          '📊 *HEXA BOT STATS*',
-          `• *Version:* v${BOT_VERSION}`,
-          `• *Mode:* ${botMode.toUpperCase()}`,
-          `• *Uptime:* ${formatDuration(Date.now() - BOT_STARTED_AT)}`,
-          `• *Memory (RSS):* ${rssMb} MB`,
-          `• *Cached Messages:* ${messageCache.size}`,
-          `• *Enabled Features:* ${activeFlags || 'none'}`,
-          '',
-          '✨ *Hexa Web Solutions*'
-        ].join('\n')
-      },
-      { quoted: msg }
-    );
+    await sendBotMessage(chatId, {
+      text: [
+        '📊 *HEXA BOT STATS*',
+        `• *Version:* v${BOT_VERSION}`,
+        `• *Cloud Session:* ${MONGODB_URI ? 'Connected' : 'Local Only'}`,
+        `• *Mode:* ${botMode.toUpperCase()}`,
+        `• *Uptime:* ${formatDuration(Date.now() - BOT_STARTED_AT)}`,
+        `• *Memory (RSS):* ${rssMb} MB`,
+        `• *Cached Messages:* ${messageCache.size}`,
+        '',
+        '✨ *Hexa Web Solutions*'
+      ].join('\n')
+    }, { quoted: msg });
     return;
   }
 
   if (cmd === 'pomodoro') {
-    if (!featureFlags.pomodoro) {
-      await sendBotMessage(chatId, { text: '⛔ Pomodoro timer is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
+    if (!featureFlags.pomodoro) { await sendBotMessage(chatId, { text: '⛔ Pomodoro timer is currently *OFF*.' }, { quoted: msg }); return; }
     const timerKey = `${chatId}:${senderJid}`;
     if (argText.toLowerCase() === 'stop' || argText.toLowerCase() === 'cancel') {
       const existing = activePomodoros.get(timerKey);
-      if (!existing) {
-        await sendBotMessage(chatId, { text: '⏱️ You have no active Pomodoro timer in this chat.' }, { quoted: msg });
-        return;
-      }
+      if (!existing) { await sendBotMessage(chatId, { text: '⏱️ You have no active Pomodoro timer in this chat.' }, { quoted: msg }); return; }
       clearTimeout(existing.timer);
       activePomodoros.delete(timerKey);
       await sendBotMessage(chatId, { text: '🛑 Pomodoro timer cancelled.' }, { quoted: msg });
@@ -1340,17 +1272,11 @@ async function handleCommand(msg, text) {
     const label = parts.slice(1).join(' ') || 'Focus Session';
 
     if (!Number.isFinite(mins) || mins < 1 || mins > 180) {
-      await sendBotMessage(
-        chatId,
-        { text: `⏱️ Usage: *${PREFIX}pomodoro <1-180 minutes> [task]* or *${PREFIX}pomodoro stop*` },
-        { quoted: msg }
-      );
+      await sendBotMessage(chatId, { text: `⏱️ Usage: *${PREFIX}pomodoro <1-180 minutes> [task]* or *${PREFIX}pomodoro stop*` }, { quoted: msg });
       return;
     }
 
-    if (activePomodoros.has(timerKey)) {
-      clearTimeout(activePomodoros.get(timerKey).timer);
-    }
+    if (activePomodoros.has(timerKey)) clearTimeout(activePomodoros.get(timerKey).timer);
 
     const userTag = `@${senderJid.split('@')[0]}`;
     const timer = setTimeout(async () => {
@@ -1366,72 +1292,29 @@ async function handleCommand(msg, text) {
     }, Math.round(mins * 60 * 1000));
 
     activePomodoros.set(timerKey, { timer, label, mins });
-    await sendBotMessage(
-      chatId,
-      {
-        text: `⏱️ *Pomodoro Started!*\n• *Duration:* ${mins} minutes\n• *Task:* ${label}\n• *Cancel:* *${PREFIX}pomodoro stop*`
-      },
-      { quoted: msg }
-    );
+    await sendBotMessage(chatId, { text: `⏱️ *Pomodoro Started!*\n• *Duration:* ${mins} minutes\n• *Task:* ${label}\n• *Cancel:* *${PREFIX}pomodoro stop*` }, { quoted: msg });
     return;
   }
 
   if (cmd === 'time' || cmd === 'worldclock') {
-    if (!featureFlags.worldclock) {
-      await sendBotMessage(chatId, { text: '⛔ World clock is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
+    if (!featureFlags.worldclock) { await sendBotMessage(chatId, { text: '⛔ World clock is currently *OFF*.' }, { quoted: msg }); return; }
     try {
       const info = await fetchWorldClock(argText || 'Colombo');
-      await sendBotMessage(
-        chatId,
-        {
-          text: [
-            `🕒 *WORLD CLOCK — ${info.label}*`,
-            `• *Local Time:* ${info.formatted}`,
-            `• *Timezone:* ${info.timeZone}`,
-            '',
-            '✨ *Hexa Web Solutions*'
-          ].join('\n')
-        },
-        { quoted: msg }
-      );
+      await sendBotMessage(chatId, {
+        text: [`🕒 *WORLD CLOCK — ${info.label}*`, `• *Local Time:* ${info.formatted}`, `• *Timezone:* ${info.timeZone}`, '', '✨ *Hexa Web Solutions*'].join('\n')
+      }, { quoted: msg });
     } catch (err) {
-      await sendBotMessage(
-        chatId,
-        { text: `⚠️ ${err?.message || 'Could not fetch time.'}` },
-        { quoted: msg }
-      );
+      await sendBotMessage(chatId, { text: `⚠️ ${err?.message || 'Could not fetch time.'}` }, { quoted: msg });
     }
     return;
   }
 
   if (cmd === 'ytinfo' || cmd === 'yt') {
-    if (!featureFlags.ytinfo) {
-      await sendBotMessage(chatId, { text: '⛔ YouTube info command is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
-    if (!argText) {
-      await sendBotMessage(
-        chatId,
-        { text: `▶️ Usage: *${PREFIX}ytinfo <youtube-url>*` },
-        { quoted: msg }
-      );
-      return;
-    }
+    if (!featureFlags.ytinfo) { await sendBotMessage(chatId, { text: '⛔ YouTube info command is currently *OFF*.' }, { quoted: msg }); return; }
+    if (!argText) { await sendBotMessage(chatId, { text: `▶️ Usage: *${PREFIX}ytinfo <youtube-url>*` }, { quoted: msg }); return; }
     try {
       const info = await fetchYoutubeInfo(argText);
-      const caption = [
-        `▶️ *${info.title}*`,
-        `• *Channel:* ${info.author}`,
-        info.authorUrl ? `• *Channel URL:* ${info.authorUrl}` : null,
-        `• *Video URL:* ${info.videoUrl}`,
-        '',
-        '✨ *Hexa Web Solutions*'
-      ]
-        .filter(Boolean)
-        .join('\n');
-
+      const caption = [`▶️ *${info.title}*`, `• *Channel:* ${info.author}`, info.authorUrl ? `• *Channel URL:* ${info.authorUrl}` : null, `• *Video URL:* ${info.videoUrl}`, '', '✨ *Hexa Web Solutions*'].filter(Boolean).join('\n');
       if (info.thumbnailUrl) {
         const thumbRes = await fetch(info.thumbnailUrl);
         if (thumbRes.ok) {
@@ -1442,100 +1325,56 @@ async function handleCommand(msg, text) {
       }
       await sendBotMessage(chatId, { text: caption }, { quoted: msg });
     } catch (err) {
-      await sendBotMessage(
-        chatId,
-        { text: `⚠️ ${err?.message || 'YouTube lookup failed.'}` },
-        { quoted: msg }
-      );
+      await sendBotMessage(chatId, { text: `⚠️ ${err?.message || 'YouTube lookup failed.'}` }, { quoted: msg });
     }
     return;
   }
 
   if (cmd === 'count') {
-    if (!featureFlags.count) {
-      await sendBotMessage(chatId, { text: '⛔ Count command is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
+    if (!featureFlags.count) { await sendBotMessage(chatId, { text: '⛔ Count command is currently *OFF*.' }, { quoted: msg }); return; }
     const quotedText = extractText(msg.message?.extendedTextMessage?.contextInfo?.quotedMessage);
     const targetText = argText || quotedText;
-    if (!targetText) {
-      await sendBotMessage(chatId, { text: `🔢 Usage: *${PREFIX}count <text>*` }, { quoted: msg });
-      return;
-    }
-    const charsWithSpaces = Array.from(targetText).length;
-    const charsNoSpaces = Array.from(targetText.replace(/\s+/g, '')).length;
-    const words = targetText.split(/\s+/).filter(Boolean).length;
-    const lines = targetText.split(/\r?\n/).length;
-    await sendBotMessage(
-      chatId,
-      {
-        text: [
-          '🔢 *TEXT COUNTER*',
-          `• *Characters (with spaces):* ${charsWithSpaces}`,
-          `• *Characters (no spaces):* ${charsNoSpaces}`,
-          `• *Words:* ${words}`,
-          `• *Lines:* ${lines}`,
-          '',
-          '✨ *Hexa Web Solutions*'
-        ].join('\n')
-      },
-      { quoted: msg }
-    );
+    if (!targetText) { await sendBotMessage(chatId, { text: `🔢 Usage: *${PREFIX}count <text>*` }, { quoted: msg }); return; }
+    await sendBotMessage(chatId, {
+      text: [
+        '🔢 *TEXT COUNTER*',
+        `• *Characters (with spaces):* ${Array.from(targetText).length}`,
+        `• *Characters (no spaces):* ${Array.from(targetText.replace(/\s+/g, '')).length}`,
+        `• *Words:* ${targetText.split(/\s+/).filter(Boolean).length}`,
+        `• *Lines:* ${targetText.split(/\r?\n/).length}`,
+        '',
+        '✨ *Hexa Web Solutions*'
+      ].join('\n')
+    }, { quoted: msg });
     return;
   }
 
   if (cmd === 'uuid') {
-    if (!featureFlags.uuid) {
-      await sendBotMessage(chatId, { text: '⛔ UUID command is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
+    if (!featureFlags.uuid) { await sendBotMessage(chatId, { text: '⛔ UUID command is currently *OFF*.' }, { quoted: msg }); return; }
     await sendBotMessage(chatId, { text: `🎲 *UUID:* \`${crypto.randomUUID()}\`` }, { quoted: msg });
     return;
   }
 
   if (cmd === 'hash') {
-    if (!featureFlags.hash) {
-      await sendBotMessage(chatId, { text: '⛔ Hash command is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
-    if (!argText) {
-      await sendBotMessage(chatId, { text: `🔐 Usage: *${PREFIX}hash <text>*` }, { quoted: msg });
-      return;
-    }
+    if (!featureFlags.hash) { await sendBotMessage(chatId, { text: '⛔ Hash command is currently *OFF*.' }, { quoted: msg }); return; }
+    if (!argText) { await sendBotMessage(chatId, { text: `🔐 Usage: *${PREFIX}hash <text>*` }, { quoted: msg }); return; }
     const digest = crypto.createHash('sha256').update(argText).digest('hex');
-    await sendBotMessage(
-      chatId,
-      { text: `🔐 *SHA-256:*\n\`${digest}\`` },
-      { quoted: msg }
-    );
+    await sendBotMessage(chatId, { text: `🔐 *SHA-256:*\n\`${digest}\`` }, { quoted: msg });
     return;
   }
 
   if (cmd === 'fancy') {
-    if (!featureFlags.fancy) {
-      await sendBotMessage(chatId, { text: '⛔ Fancy command is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
-    if (!argText) {
-      await sendBotMessage(chatId, { text: `✨ Usage: *${PREFIX}fancy <text>*` }, { quoted: msg });
-      return;
-    }
+    if (!featureFlags.fancy) { await sendBotMessage(chatId, { text: '⛔ Fancy command is currently *OFF*.' }, { quoted: msg }); return; }
+    if (!argText) { await sendBotMessage(chatId, { text: `✨ Usage: *${PREFIX}fancy <text>*` }, { quoted: msg }); return; }
     await sendBotMessage(chatId, { text: toFancyText(argText) }, { quoted: msg });
     return;
   }
 
   if (cmd === 'unit') {
-    if (!featureFlags.unit) {
-      await sendBotMessage(chatId, { text: '⛔ Unit command is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
+    if (!featureFlags.unit) { await sendBotMessage(chatId, { text: '⛔ Unit command is currently *OFF*.' }, { quoted: msg }); return; }
     try {
       const converted = convertUnit(argText);
-      await sendBotMessage(
-        chatId,
-        { text: `📏 *Converted:* ${argText} = *${converted}*` },
-        { quoted: msg }
-      );
+      await sendBotMessage(chatId, { text: `📏 *Converted:* ${argText} = *${converted}*` }, { quoted: msg });
     } catch (err) {
       await sendBotMessage(chatId, { text: `⚠️ ${err?.message || 'Conversion error.'}` }, { quoted: msg });
     }
@@ -1543,28 +1382,17 @@ async function handleCommand(msg, text) {
   }
 
   if (cmd === 'translate' || cmd === 'tr') {
-    if (!featureFlags.translate) {
-      await sendBotMessage(chatId, { text: '⛔ Translate command is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
+    if (!featureFlags.translate) { await sendBotMessage(chatId, { text: '⛔ Translate command is currently *OFF*.' }, { quoted: msg }); return; }
     const parts = argText.split(/\s+/);
     const targetLang = (parts.shift() || '').toLowerCase();
     const sourceText = parts.join(' ').trim();
     if (!targetLang || !sourceText) {
-      await sendBotMessage(
-        chatId,
-        { text: `🌐 Usage: *${PREFIX}translate <lang> <text>* (Example: *${PREFIX}translate si Hello world*)` },
-        { quoted: msg }
-      );
+      await sendBotMessage(chatId, { text: `🌐 Usage: *${PREFIX}translate <lang> <text>*` }, { quoted: msg });
       return;
     }
     try {
       const out = await translateText(targetLang, sourceText);
-      await sendBotMessage(
-        chatId,
-        { text: `🌐 *Translated (${targetLang}):*\n${out}\n\n✨ *Hexa Web Solutions*` },
-        { quoted: msg }
-      );
+      await sendBotMessage(chatId, { text: `🌐 *Translated (${targetLang}):*\n${out}\n\n✨ *Hexa Web Solutions*` }, { quoted: msg });
     } catch (err) {
       await sendBotMessage(chatId, { text: `⚠️ ${err?.message || 'Translation failed.'}` }, { quoted: msg });
     }
@@ -1572,31 +1400,13 @@ async function handleCommand(msg, text) {
   }
 
   if (cmd === 'weather') {
-    if (!featureFlags.weather) {
-      await sendBotMessage(chatId, { text: '⛔ Weather command is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
-    if (!argText) {
-      await sendBotMessage(chatId, { text: `🌤️ Usage: *${PREFIX}weather <city>*` }, { quoted: msg });
-      return;
-    }
+    if (!featureFlags.weather) { await sendBotMessage(chatId, { text: '⛔ Weather command is currently *OFF*.' }, { quoted: msg }); return; }
+    if (!argText) { await sendBotMessage(chatId, { text: `🌤️ Usage: *${PREFIX}weather <city>*` }, { quoted: msg }); return; }
     try {
       const wx = await fetchWeatherByCity(argText);
-      await sendBotMessage(
-        chatId,
-        {
-          text: [
-            `🌤️ *Weather — ${wx.name}*`,
-            `• *Temperature:* ${wx.temp}°C`,
-            `• *Humidity:* ${wx.humidity}%`,
-            `• *Wind:* ${wx.wind} km/h`,
-            `• *Code:* ${wx.code}`,
-            '',
-            '✨ *Hexa Web Solutions*'
-          ].join('\n')
-        },
-        { quoted: msg }
-      );
+      await sendBotMessage(chatId, {
+        text: [`🌤️ *Weather — ${wx.name}*`, `• *Temperature:* ${wx.temp}°C`, `• *Humidity:* ${wx.humidity}%`, `• *Wind:* ${wx.wind} km/h`, `• *Code:* ${wx.code}`, '', '✨ *Hexa Web Solutions*'].join('\n')
+      }, { quoted: msg });
     } catch (err) {
       await sendBotMessage(chatId, { text: `⚠️ ${err?.message || 'Weather lookup failed.'}` }, { quoted: msg });
     }
@@ -1604,14 +1414,8 @@ async function handleCommand(msg, text) {
   }
 
   if (cmd === 'wiki') {
-    if (!featureFlags.wiki) {
-      await sendBotMessage(chatId, { text: '⛔ Wiki command is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
-    if (!argText) {
-      await sendBotMessage(chatId, { text: `📚 Usage: *${PREFIX}wiki <topic>*` }, { quoted: msg });
-      return;
-    }
+    if (!featureFlags.wiki) { await sendBotMessage(chatId, { text: '⛔ Wiki command is currently *OFF*.' }, { quoted: msg }); return; }
+    if (!argText) { await sendBotMessage(chatId, { text: `📚 Usage: *${PREFIX}wiki <topic>*` }, { quoted: msg }); return; }
     try {
       const info = await fetchWikiSummary(argText);
       const lines = [`📚 *${info.title}*`, '', info.extract];
@@ -1625,31 +1429,14 @@ async function handleCommand(msg, text) {
   }
 
   if (cmd === 'crop') {
-    if (!featureFlags.crop) {
-      await sendBotMessage(chatId, { text: '⛔ Crop command is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
+    if (!featureFlags.crop) { await sendBotMessage(chatId, { text: '⛔ Crop command is currently *OFF*.' }, { quoted: msg }); return; }
     const targetImg = getTargetImageMessage(msg);
-    if (!targetImg) {
-      await sendBotMessage(
-        chatId,
-        { text: `✂️ Reply to an image or send an image with caption *${PREFIX}crop 1:1*` },
-        { quoted: msg }
-      );
-      return;
-    }
+    if (!targetImg) { await sendBotMessage(chatId, { text: `✂️ Reply to an image or send an image with caption *${PREFIX}crop 1:1*` }, { quoted: msg }); return; }
     const ratioArg = argText || '1:1';
     try {
       const rawBuf = await mediaToBuffer(targetImg, 'image');
       const croppedBuf = await cropImageToRatio(rawBuf, ratioArg);
-      await sendBotMessage(
-        chatId,
-        {
-          image: croppedBuf,
-          caption: `✂️ *Cropped (${ratioArg})*\n\n✨ *Hexa Web Solutions*`
-        },
-        { quoted: msg }
-      );
+      await sendBotMessage(chatId, { image: croppedBuf, caption: `✂️ *Cropped (${ratioArg})*\n\n✨ *Hexa Web Solutions*` }, { quoted: msg });
     } catch (err) {
       await sendBotMessage(chatId, { text: `⚠️ ${err?.message || 'Crop failed.'}` }, { quoted: msg });
     }
@@ -1657,32 +1444,13 @@ async function handleCommand(msg, text) {
   }
 
   if (cmd === 'img2pdf') {
-    if (!featureFlags.img2pdf) {
-      await sendBotMessage(chatId, { text: '⛔ Img2PDF command is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
+    if (!featureFlags.img2pdf) { await sendBotMessage(chatId, { text: '⛔ Img2PDF command is currently *OFF*.' }, { quoted: msg }); return; }
     const targetImg = getTargetImageMessage(msg);
-    if (!targetImg) {
-      await sendBotMessage(
-        chatId,
-        { text: `📄 Reply to an image or send an image with caption *${PREFIX}img2pdf*` },
-        { quoted: msg }
-      );
-      return;
-    }
+    if (!targetImg) { await sendBotMessage(chatId, { text: `📄 Reply to an image or send an image with caption *${PREFIX}img2pdf*` }, { quoted: msg }); return; }
     try {
       const rawBuf = await mediaToBuffer(targetImg, 'image');
       const pdfBuf = await imageBufferToPdfBuffer(rawBuf);
-      await sendBotMessage(
-        chatId,
-        {
-          document: pdfBuf,
-          mimetype: 'application/pdf',
-          fileName: 'hexa-image.pdf',
-          caption: '📄 *Converted to PDF*\n\n✨ *Hexa Web Solutions*'
-        },
-        { quoted: msg }
-      );
+      await sendBotMessage(chatId, { document: pdfBuf, mimetype: 'application/pdf', fileName: 'hexa-image.pdf', caption: '📄 *Converted to PDF*\n\n✨ *Hexa Web Solutions*' }, { quoted: msg });
     } catch (err) {
       await sendBotMessage(chatId, { text: `⚠️ ${err?.message || 'PDF conversion failed.'}` }, { quoted: msg });
     }
@@ -1690,37 +1458,16 @@ async function handleCommand(msg, text) {
   }
 
   if (cmd === 'invoice') {
-    if (!featureFlags.invoice) {
-      await sendBotMessage(chatId, { text: '⛔ Invoice generator is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
+    if (!featureFlags.invoice) { await sendBotMessage(chatId, { text: '⛔ Invoice generator is currently *OFF*.' }, { quoted: msg }); return; }
     const parts = argText.split('|').map((s) => s.trim());
     if (parts.length < 3 || !parts[0] || !parts[1] || !parts[2]) {
-      await sendBotMessage(
-        chatId,
-        { text: `🧾 Usage: *${PREFIX}invoice <Client Name> | <Service/Item> | <Amount>*\nExample: *${PREFIX}invoice John Doe | Website Design | $250*` },
-        { quoted: msg }
-      );
+      await sendBotMessage(chatId, { text: `🧾 Usage: *${PREFIX}invoice <Client Name> | <Service/Item> | <Amount>*` }, { quoted: msg });
       return;
     }
     try {
       const invoiceNo = `INV-${Date.now().toString().slice(-6)}`;
-      const pdfBuf = await buildInvoicePdfBuffer({
-        client: parts[0],
-        item: parts[1],
-        amount: parts[2],
-        invoiceNo
-      });
-      await sendBotMessage(
-        chatId,
-        {
-          document: pdfBuf,
-          mimetype: 'application/pdf',
-          fileName: `${invoiceNo}.pdf`,
-          caption: `🧾 *Invoice ${invoiceNo}* for *${parts[0]}*\n\n✨ *Hexa Web Solutions*`
-        },
-        { quoted: msg }
-      );
+      const pdfBuf = await buildInvoicePdfBuffer({ client: parts[0], item: parts[1], amount: parts[2], invoiceNo });
+      await sendBotMessage(chatId, { document: pdfBuf, mimetype: 'application/pdf', fileName: `${invoiceNo}.pdf`, caption: `🧾 *Invoice ${invoiceNo}* for *${parts[0]}*\n\n✨ *Hexa Web Solutions*` }, { quoted: msg });
     } catch (err) {
       await sendBotMessage(chatId, { text: `⚠️ ${err?.message || 'Invoice generation failed.'}` }, { quoted: msg });
     }
@@ -1728,201 +1475,86 @@ async function handleCommand(msg, text) {
   }
 
   if (cmd === 'calc' || cmd === 'math') {
-    if (!featureFlags.calc) {
-      await sendBotMessage(chatId, { text: '⛔ Calc command is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
-    if (!argText) {
-      await sendBotMessage(
-        chatId,
-        { text: `🧮 Usage: *${PREFIX}calc <expression>* (Example: *${PREFIX}calc (25 + 15) * 2*)` },
-        { quoted: msg }
-      );
-      return;
-    }
+    if (!featureFlags.calc) { await sendBotMessage(chatId, { text: '⛔ Calc command is currently *OFF*.' }, { quoted: msg }); return; }
+    if (!argText) { await sendBotMessage(chatId, { text: `🧮 Usage: *${PREFIX}calc <expression>*` }, { quoted: msg }); return; }
     try {
       const answer = evaluateMathExpression(argText);
-      await sendBotMessage(
-        chatId,
-        { text: `🧮 *Result:* \`${argText}\` = *${answer}*` },
-        { quoted: msg }
-      );
+      await sendBotMessage(chatId, { text: `🧮 *Result:* \`${argText}\` = *${answer}*` }, { quoted: msg });
     } catch (err) {
-      await sendBotMessage(
-        chatId,
-        { text: `⚠️ ${err?.message || 'Could not calculate expression.'}` },
-        { quoted: msg }
-      );
+      await sendBotMessage(chatId, { text: `⚠️ ${err?.message || 'Could not calculate expression.'}` }, { quoted: msg });
     }
     return;
   }
 
   if (cmd === 'big' || cmd === 'art' || cmd === 'bigtext') {
-    if (!featureFlags.bigtext) {
-      await sendBotMessage(chatId, { text: '⛔ Big text command is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
-    if (!argText) {
-      await sendBotMessage(
-        chatId,
-        { text: `🅰️ Usage: *${PREFIX}big <short text>* (Example: *${PREFIX}big HEXA*)` },
-        { quoted: msg }
-      );
-      return;
-    }
+    if (!featureFlags.bigtext) { await sendBotMessage(chatId, { text: '⛔ Big text command is currently *OFF*.' }, { quoted: msg }); return; }
+    if (!argText) { await sendBotMessage(chatId, { text: `🅰️ Usage: *${PREFIX}big <short text>*` }, { quoted: msg }); return; }
     const artBlock = renderBigTextArt(argText);
-    await sendBotMessage(
-      chatId,
-      { text: `${artBlock}\n\n✨ *Hexa Web Solutions*` },
-      { quoted: msg }
-    );
+    await sendBotMessage(chatId, { text: `${artBlock}\n\n✨ *Hexa Web Solutions*` }, { quoted: msg });
     return;
   }
 
   if (cmd === 'mp3' || cmd === 'toaudio') {
-    if (!featureFlags.mp3) {
-      await sendBotMessage(chatId, { text: '⛔ MP3 converter is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
-
+    if (!featureFlags.mp3) { await sendBotMessage(chatId, { text: '⛔ MP3 converter is currently *OFF*.' }, { quoted: msg }); return; }
     const quoted = getQuotedMessage(msg);
     const direct = unwrapInnerMessage(msg.message);
     const videoMsg = quoted?.videoMessage || quoted?.ptvMessage || direct?.videoMessage || direct?.ptvMessage;
     const audioMsg = quoted?.audioMessage || direct?.audioMessage;
 
     if (!videoMsg && !audioMsg) {
-      await sendBotMessage(
-        chatId,
-        { text: `🎵 Reply to a video, video note, voice note, or audio file with *${PREFIX}mp3*.` },
-        { quoted: msg }
-      );
+      await sendBotMessage(chatId, { text: `🎵 Reply to a video, video note, voice note, or audio file with *${PREFIX}mp3*.` }, { quoted: msg });
       return;
     }
 
     await sendBotMessage(chatId, { text: '🔄 Converting to MP3...' }, { quoted: msg });
-
     const isVideo = Boolean(videoMsg);
     const mediaObj = isVideo ? videoMsg : audioMsg;
     const rawBuf = await mediaToBuffer(mediaObj, isVideo ? 'video' : 'audio');
     const mp3Buf = await convertBufferToMp3(rawBuf, isVideo ? 'mp4' : 'ogg');
-
-    await sendBotMessage(
-      chatId,
-      {
-        audio: mp3Buf,
-        mimetype: 'audio/mpeg',
-        ptt: false
-      },
-      { quoted: msg }
-    );
+    await sendBotMessage(chatId, { audio: mp3Buf, mimetype: 'audio/mpeg', ptt: false }, { quoted: msg });
     return;
   }
 
   if (cmd === 'song') {
-    if (!featureFlags.song) {
-      await sendBotMessage(chatId, { text: '⛔ Song downloader is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
-
-    if (!argText) {
-      await sendBotMessage(
-        chatId,
-        { text: `🎶 Usage: *${PREFIX}song <song name or link>*` },
-        { quoted: msg }
-      );
-      return;
-    }
-
+    if (!featureFlags.song) { await sendBotMessage(chatId, { text: '⛔ Song downloader is currently *OFF*.' }, { quoted: msg }); return; }
+    if (!argText) { await sendBotMessage(chatId, { text: `🎶 Usage: *${PREFIX}song <song name or link>*` }, { quoted: msg }); return; }
     await sendBotMessage(chatId, { text: `🎶 Searching for *${argText}*...` }, { quoted: msg });
-
     try {
       const { title, audioBuffer } = await fetchSongAudio(argText);
       await sendBotMessage(chatId, { text: `⬇️ Sending: *${title}*\n\n✨ *Hexa Web Solutions*` });
-      await sendBotMessage(
-        chatId,
-        {
-          audio: audioBuffer,
-          mimetype: 'audio/mpeg',
-          ptt: false
-        },
-        { quoted: msg }
-      );
+      await sendBotMessage(chatId, { audio: audioBuffer, mimetype: 'audio/mpeg', ptt: false }, { quoted: msg });
     } catch (err) {
-      await sendBotMessage(
-        chatId,
-        { text: `⚠️ Could not download song: ${err?.message || 'Unknown error'}` },
-        { quoted: msg }
-      );
+      await sendBotMessage(chatId, { text: `⚠️ Could not download song: ${err?.message || 'Unknown error'}` }, { quoted: msg });
     }
     return;
   }
 
   if (cmd === 'qr') {
-    if (!featureFlags.qr) {
-      await sendBotMessage(chatId, { text: '⛔ QR command is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
+    if (!featureFlags.qr) { await sendBotMessage(chatId, { text: '⛔ QR command is currently *OFF*.' }, { quoted: msg }); return; }
     const payload = argText || 'https://hexasolutions.online';
     const qrBuffer = await QRCode.toBuffer(payload, { width: 512, margin: 2 });
-    await sendBotMessage(
-      chatId,
-      {
-        image: qrBuffer,
-        caption: `🔳 *QR Code Generated*\n${payload}\n\n✨ *Hexa Web Solutions*`
-      },
-      { quoted: msg }
-    );
+    await sendBotMessage(chatId, { image: qrBuffer, caption: `🔳 *QR Code Generated*\n${payload}\n\n✨ *Hexa Web Solutions*` }, { quoted: msg });
     return;
   }
 
   if (cmd === 'qrread' || cmd === 'decodeqr') {
-    if (!featureFlags.qrread) {
-      await sendBotMessage(chatId, { text: '⛔ QR reader is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
+    if (!featureFlags.qrread) { await sendBotMessage(chatId, { text: '⛔ QR reader is currently *OFF*.' }, { quoted: msg }); return; }
     const targetImg = getTargetImageMessage(msg);
-    if (!targetImg) {
-      await sendBotMessage(
-        chatId,
-        { text: `🔍 Reply to a QR code image with *${PREFIX}qrread* to decode it.` },
-        { quoted: msg }
-      );
-      return;
-    }
+    if (!targetImg) { await sendBotMessage(chatId, { text: `🔍 Reply to a QR code image with *${PREFIX}qrread* to decode it.` }, { quoted: msg }); return; }
     try {
       const imgBuf = await mediaToBuffer(targetImg, 'image');
       const decodedText = await decodeQrFromImageBuffer(imgBuf);
-      await sendBotMessage(
-        chatId,
-        { text: `🔍 *QR Code Decoded:*\n${decodedText}\n\n✨ *Hexa Web Solutions*` },
-        { quoted: msg }
-      );
+      await sendBotMessage(chatId, { text: `🔍 *QR Code Decoded:*\n${decodedText}\n\n✨ *Hexa Web Solutions*` }, { quoted: msg });
     } catch (err) {
-      await sendBotMessage(
-        chatId,
-        { text: `⚠️ ${err?.message || 'Could not read QR code.'}` },
-        { quoted: msg }
-      );
+      await sendBotMessage(chatId, { text: `⚠️ ${err?.message || 'Could not read QR code.'}` }, { quoted: msg });
     }
     return;
   }
 
   if (cmd === 's' || cmd === 'sticker') {
-    if (!featureFlags.sticker) {
-      await sendBotMessage(chatId, { text: '⛔ Sticker command is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
+    if (!featureFlags.sticker) { await sendBotMessage(chatId, { text: '⛔ Sticker command is currently *OFF*.' }, { quoted: msg }); return; }
     const targetImg = getTargetImageMessage(msg);
-
-    if (!targetImg) {
-      await sendBotMessage(
-        chatId,
-        { text: `🖼️ Reply to an image or send an image with caption *${PREFIX}s*.` },
-        { quoted: msg }
-      );
-      return;
-    }
-
+    if (!targetImg) { await sendBotMessage(chatId, { text: `🖼️ Reply to an image or send an image with caption *${PREFIX}s*.` }, { quoted: msg }); return; }
     const imgBuffer = await mediaToBuffer(targetImg, 'image');
     const stickerBuffer = await buildStickerBuffer(imgBuffer);
     await sendBotMessage(chatId, { sticker: stickerBuffer }, { quoted: msg });
@@ -1930,202 +1562,81 @@ async function handleCommand(msg, text) {
   }
 
   if (cmd === 'toimg' || cmd === 'toimage') {
-    if (!featureFlags.toimg) {
-      await sendBotMessage(chatId, { text: '⛔ Toimg command is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
+    if (!featureFlags.toimg) { await sendBotMessage(chatId, { text: '⛔ Toimg command is currently *OFF*.' }, { quoted: msg }); return; }
     const quoted = getQuotedMessage(msg);
     const direct = unwrapInnerMessage(msg.message);
     const targetSticker = quoted?.stickerMessage || direct?.stickerMessage;
-
-    if (!targetSticker) {
-      await sendBotMessage(
-        chatId,
-        { text: `📸 Reply to a sticker with *${PREFIX}toimg* to convert it to an image.` },
-        { quoted: msg }
-      );
-      return;
-    }
-
+    if (!targetSticker) { await sendBotMessage(chatId, { text: `📸 Reply to a sticker with *${PREFIX}toimg* to convert it to an image.` }, { quoted: msg }); return; }
     const stickerBuf = await mediaToBuffer(targetSticker, 'sticker');
     const pngBuf = await stickerToPngBuffer(stickerBuf);
-    await sendBotMessage(
-      chatId,
-      {
-        image: pngBuf,
-        caption: '📸 *Converted to Image*\n\n✨ *Hexa Web Solutions*'
-      },
-      { quoted: msg }
-    );
+    await sendBotMessage(chatId, { image: pngBuf, caption: '📸 *Converted to Image*\n\n✨ *Hexa Web Solutions*' }, { quoted: msg });
     return;
   }
 
   if (cmd === 'gif' || cmd === 'tovideo') {
-    if (!featureFlags.tovideo) {
-      await sendBotMessage(chatId, { text: '⛔ GIF/Video converter is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
+    if (!featureFlags.tovideo) { await sendBotMessage(chatId, { text: '⛔ GIF/Video converter is currently *OFF*.' }, { quoted: msg }); return; }
     const quoted = getQuotedMessage(msg);
     const direct = unwrapInnerMessage(msg.message);
     const targetSticker = quoted?.stickerMessage || direct?.stickerMessage;
     const targetVideo = quoted?.videoMessage || direct?.videoMessage;
-
-    if (!targetSticker && !targetVideo) {
-      await sendBotMessage(
-        chatId,
-        { text: `🎞️ Reply to a sticker or video with *${PREFIX}gif* or *${PREFIX}tovideo*.` },
-        { quoted: msg }
-      );
-      return;
-    }
-
+    if (!targetSticker && !targetVideo) { await sendBotMessage(chatId, { text: `🎞️ Reply to a sticker or video with *${PREFIX}gif* or *${PREFIX}tovideo*.` }, { quoted: msg }); return; }
     try {
       if (targetVideo) {
         const vidBuf = await mediaToBuffer(targetVideo, 'video');
-        await sendBotMessage(
-          chatId,
-          {
-            video: vidBuf,
-            gifPlayback: true,
-            caption: '🎞️ *Converted to GIF Playback*\n\n✨ *Hexa Web Solutions*'
-          },
-          { quoted: msg }
-        );
+        await sendBotMessage(chatId, { video: vidBuf, gifPlayback: true, caption: '🎞️ *Converted to GIF Playback*\n\n✨ *Hexa Web Solutions*' }, { quoted: msg });
         return;
       }
-
       const stickerBuf = await mediaToBuffer(targetSticker, 'sticker');
       const mp4Buf = await webpOrVideoToMp4Buffer(stickerBuf, 'webp');
-      await sendBotMessage(
-        chatId,
-        {
-          video: mp4Buf,
-          gifPlayback: true,
-          caption: '🎞️ *Sticker Converted to Video/GIF*\n\n✨ *Hexa Web Solutions*'
-        },
-        { quoted: msg }
-      );
+      await sendBotMessage(chatId, { video: mp4Buf, gifPlayback: true, caption: '🎞️ *Sticker Converted to Video/GIF*\n\n✨ *Hexa Web Solutions*' }, { quoted: msg });
     } catch (err) {
-      await sendBotMessage(
-        chatId,
-        { text: `⚠️ Conversion failed: ${err?.message || 'Try an animated sticker or short video.'}` },
-        { quoted: msg }
-      );
+      await sendBotMessage(chatId, { text: `⚠️ Conversion failed: ${err?.message || 'Try an animated sticker or short video.'}` }, { quoted: msg });
     }
     return;
   }
 
   if (cmd === 'tovid' || cmd === 'ptv2vid' || cmd === 'videonote') {
-    if (!featureFlags.videonote) {
-      await sendBotMessage(chatId, { text: '⛔ Video note converter is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
+    if (!featureFlags.videonote) { await sendBotMessage(chatId, { text: '⛔ Video note converter is currently *OFF*.' }, { quoted: msg }); return; }
     const quoted = getQuotedMessage(msg);
     const direct = unwrapInnerMessage(msg.message);
     const targetPtv = quoted?.ptvMessage || direct?.ptvMessage || quoted?.videoMessage;
-
-    if (!targetPtv) {
-      await sendBotMessage(
-        chatId,
-        { text: `⭕ Reply to a circular video note with *${PREFIX}tovid* to convert it to a normal video.` },
-        { quoted: msg }
-      );
-      return;
-    }
-
+    if (!targetPtv) { await sendBotMessage(chatId, { text: `⭕ Reply to a circular video note with *${PREFIX}tovid* to convert it to a normal video.` }, { quoted: msg }); return; }
     try {
       const videoBuf = await mediaToBuffer(targetPtv, 'video');
-      await sendBotMessage(
-        chatId,
-        {
-          video: videoBuf,
-          ptv: false,
-          caption: '🎥 *Video Note Converted to Standard Video*\n\n✨ *Hexa Web Solutions*'
-        },
-        { quoted: msg }
-      );
+      await sendBotMessage(chatId, { video: videoBuf, ptv: false, caption: '🎥 *Video Note Converted to Standard Video*\n\n✨ *Hexa Web Solutions*' }, { quoted: msg });
     } catch (err) {
-      await sendBotMessage(
-        chatId,
-        { text: `⚠️ Could not convert video note: ${err?.message || 'Unknown error'}` },
-        { quoted: msg }
-      );
+      await sendBotMessage(chatId, { text: `⚠️ Could not convert video note: ${err?.message || 'Unknown error'}` }, { quoted: msg });
     }
     return;
   }
 
   if (cmd === 'vv' || cmd === 'viewonce') {
-    if (!featureFlags.viewonce) {
-      await sendBotMessage(chatId, { text: '⛔ View-once saver is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
+    if (!featureFlags.viewonce) { await sendBotMessage(chatId, { text: '⛔ View-once saver is currently *OFF*.' }, { quoted: msg }); return; }
     const rawQuoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
     const innerQuoted = unwrapInnerMessage(rawQuoted);
-
-    if (!innerQuoted) {
-      await sendBotMessage(
-        chatId,
-        { text: `👁️‍🗨️ Reply to a view-once photo, video, or voice message with *${PREFIX}vv*.` },
-        { quoted: msg }
-      );
-      return;
-    }
-
+    if (!innerQuoted) { await sendBotMessage(chatId, { text: `👁️‍🗨️ Reply to a view-once photo, video, or voice message with *${PREFIX}vv*.` }, { quoted: msg }); return; }
     try {
       if (innerQuoted.imageMessage) {
         const buf = await mediaToBuffer(innerQuoted.imageMessage, 'image');
         const cap = innerQuoted.imageMessage.caption || '';
-        await sendBotMessage(
-          chatId,
-          {
-            image: buf,
-            caption: `👁️‍🗨️ *View-Once Saved*${cap ? `\n${cap}` : ''}\n\n✨ *Hexa Web Solutions*`
-          },
-          { quoted: msg }
-        );
+        await sendBotMessage(chatId, { image: buf, caption: `👁️‍🗨️ *View-Once Saved*${cap ? `\n${cap}` : ''}\n\n✨ *Hexa Web Solutions*` }, { quoted: msg });
         return;
       }
-
       if (innerQuoted.videoMessage || innerQuoted.ptvMessage) {
         const vidObj = innerQuoted.videoMessage || innerQuoted.ptvMessage;
         const buf = await mediaToBuffer(vidObj, 'video');
         const cap = vidObj.caption || '';
-        await sendBotMessage(
-          chatId,
-          {
-            video: buf,
-            caption: `👁️‍🗨️ *View-Once Saved*${cap ? `\n${cap}` : ''}\n\n✨ *Hexa Web Solutions*`
-          },
-          { quoted: msg }
-        );
+        await sendBotMessage(chatId, { video: buf, caption: `👁️‍🗨️ *View-Once Saved*${cap ? `\n${cap}` : ''}\n\n✨ *Hexa Web Solutions*` }, { quoted: msg });
         return;
       }
-
       if (innerQuoted.audioMessage) {
         const buf = await mediaToBuffer(innerQuoted.audioMessage, 'audio');
-        await sendBotMessage(
-          chatId,
-          {
-            audio: buf,
-            mimetype: innerQuoted.audioMessage.mimetype || 'audio/mpeg',
-            ptt: false
-          },
-          { quoted: msg }
-        );
+        await sendBotMessage(chatId, { audio: buf, mimetype: innerQuoted.audioMessage.mimetype || 'audio/mpeg', ptt: false }, { quoted: msg });
         return;
       }
-
-      await sendBotMessage(
-        chatId,
-        { text: '⚠️ Replied message does not contain supported view-once media.' },
-        { quoted: msg }
-      );
+      await sendBotMessage(chatId, { text: '⚠️ Replied message does not contain supported view-once media.' }, { quoted: msg });
     } catch (err) {
-      await sendBotMessage(
-        chatId,
-        { text: `⚠️ Could not save view-once media: ${err?.message || 'Unknown error'}` },
-        { quoted: msg }
-      );
+      await sendBotMessage(chatId, { text: `⚠️ Could not save view-once media: ${err?.message || 'Unknown error'}` }, { quoted: msg });
     }
     return;
   }
@@ -2133,38 +1644,16 @@ async function handleCommand(msg, text) {
   if (cmd === 'readstatus' || cmd === 'savestatus') {
     const rawQuoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
     const innerQuoted = unwrapInnerMessage(rawQuoted);
-    if (!innerQuoted) {
-      await sendBotMessage(
-        chatId,
-        { text: `📥 Reply to a contact's WhatsApp status with *${PREFIX}readstatus* to save it.` },
-        { quoted: msg }
-      );
-      return;
-    }
-
+    if (!innerQuoted) { await sendBotMessage(chatId, { text: `📥 Reply to a contact's WhatsApp status with *${PREFIX}readstatus* to save it.` }, { quoted: msg }); return; }
     try {
       if (innerQuoted.imageMessage) {
         const buf = await mediaToBuffer(innerQuoted.imageMessage, 'image');
-        await sendBotMessage(
-          chatId,
-          {
-            image: buf,
-            caption: `📥 *Saved Status*\n${innerQuoted.imageMessage.caption || ''}`.trim()
-          },
-          { quoted: msg }
-        );
+        await sendBotMessage(chatId, { image: buf, caption: `📥 *Saved Status*\n${innerQuoted.imageMessage.caption || ''}`.trim() }, { quoted: msg });
         return;
       }
       if (innerQuoted.videoMessage) {
         const buf = await mediaToBuffer(innerQuoted.videoMessage, 'video');
-        await sendBotMessage(
-          chatId,
-          {
-            video: buf,
-            caption: `📥 *Saved Status*\n${innerQuoted.videoMessage.caption || ''}`.trim()
-          },
-          { quoted: msg }
-        );
+        await sendBotMessage(chatId, { video: buf, caption: `📥 *Saved Status*\n${innerQuoted.videoMessage.caption || ''}`.trim() }, { quoted: msg });
         return;
       }
       const statusText = extractText(innerQuoted);
@@ -2174,31 +1663,20 @@ async function handleCommand(msg, text) {
       }
       await sendBotMessage(chatId, { text: '⚠️ Unsupported status type.' }, { quoted: msg });
     } catch (err) {
-      await sendBotMessage(
-        chatId,
-        { text: `⚠️ Failed to save status: ${err?.message || 'Unknown error'}` },
-        { quoted: msg }
-      );
+      await sendBotMessage(chatId, { text: `⚠️ Failed to save status: ${err?.message || 'Unknown error'}` }, { quoted: msg });
     }
     return;
   }
 
   if (!isGroup) {
     if (['tagall', 'mute', 'unmute'].includes(cmd)) {
-      await sendBotMessage(
-        chatId,
-        { text: '👥 This command can only be used in a group chat.' },
-        { quoted: msg }
-      );
+      await sendBotMessage(chatId, { text: '👥 This command can only be used in a group chat.' }, { quoted: msg });
     }
     return;
   }
 
   if (cmd === 'tagall') {
-    if (!featureFlags.tagall) {
-      await sendBotMessage(chatId, { text: '⛔ Tagall command is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
+    if (!featureFlags.tagall) { await sendBotMessage(chatId, { text: '⛔ Tagall command is currently *OFF*.' }, { quoted: msg }); return; }
     const metadata = await sock.groupMetadata(chatId);
     const mentions = metadata.participants.map((p) => p.id);
     const header = argText ? `📣 *${argText}*\n\n` : '📣 *Group Mention:*\n';
@@ -2208,20 +1686,14 @@ async function handleCommand(msg, text) {
   }
 
   if (cmd === 'mute') {
-    if (!featureFlags.groupcontrol) {
-      await sendBotMessage(chatId, { text: '⛔ Group control is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
+    if (!featureFlags.groupcontrol) { await sendBotMessage(chatId, { text: '⛔ Group control is currently *OFF*.' }, { quoted: msg }); return; }
     await sock.groupSettingUpdate(chatId, 'announcement');
     await sendBotMessage(chatId, { text: '🔇 Group muted. Only admins can send messages now.' });
     return;
   }
 
   if (cmd === 'unmute') {
-    if (!featureFlags.groupcontrol) {
-      await sendBotMessage(chatId, { text: '⛔ Group control is currently *OFF*.' }, { quoted: msg });
-      return;
-    }
+    if (!featureFlags.groupcontrol) { await sendBotMessage(chatId, { text: '⛔ Group control is currently *OFF*.' }, { quoted: msg }); return; }
     await sock.groupSettingUpdate(chatId, 'not_announcement');
     await sendBotMessage(chatId, { text: '🔊 Group unmuted. All members can send messages now.' });
   }
@@ -2229,9 +1701,8 @@ async function handleCommand(msg, text) {
 
 async function handleAntiDelete(msg) {
   if (!featureFlags.antidelete) return;
-
   const protocolMsg = msg.message?.protocolMessage;
-  if (!protocolMsg || protocolMsg.type !== 0) return; // 0 = REVOKE
+  if (!protocolMsg || protocolMsg.type !== 0) return;
 
   const chatId = msg.key?.remoteJid || protocolMsg.key?.remoteJid;
   const revokedId = protocolMsg.key?.id;
@@ -2250,14 +1721,7 @@ async function handleAntiDelete(msg) {
 
   if (bodyText) {
     await sendBotMessage(chatId, {
-      text: [
-        '🗑️ *ANTI-DELETE ALERT*',
-        `📍 *Chat:* ${scopeLabel}`,
-        `👤 *Deleted by:* ${senderLabel}`,
-        `💬 *Message:* ${bodyText}`,
-        '',
-        '✨ *Hexa Web Solutions*'
-      ].join('\n'),
+      text: ['🗑️ *ANTI-DELETE ALERT*', `📍 *Chat:* ${scopeLabel}`, `👤 *Deleted by:* ${senderLabel}`, `💬 *Message:* ${bodyText}`, '', '✨ *Hexa Web Solutions*'].join('\n'),
       mentions
     });
     return;
@@ -2268,20 +1732,14 @@ async function handleAntiDelete(msg) {
     const buf = await mediaToBuffer(innerOrig.imageMessage, 'image');
     await sendBotMessage(chatId, {
       image: buf,
-      caption: [
-        '🗑️ *ANTI-DELETE ALERT*',
-        `📍 *Chat:* ${scopeLabel}`,
-        `👤 *Image deleted by:* ${senderLabel}`,
-        '',
-        '✨ *Hexa Web Solutions*'
-      ].join('\n'),
+      caption: ['🗑️ *ANTI-DELETE ALERT*', `📍 *Chat:* ${scopeLabel}`, `👤 *Image deleted by:* ${senderLabel}`, '', '✨ *Hexa Web Solutions*'].join('\n'),
       mentions
     });
   }
 }
 
 async function runStartBot() {
-  if (!fs.existsSync(SESSION_DIR)) {
+  if (!MONGODB_URI && !fs.existsSync(SESSION_DIR)) {
     fs.mkdirSync(SESSION_DIR, { recursive: true });
   }
 
@@ -2293,10 +1751,10 @@ async function runStartBot() {
     sock = null;
   }
 
-  const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
+  const { state, saveCreds } = await useMongoAuthState();
   const { version } = await fetchLatestBaileysVersion();
 
-  setStatus('connecting', 'Initializing WhatsApp socket...');
+  setStatus('connecting', MONGODB_URI ? 'Loading cloud session & connecting...' : 'Initializing WhatsApp socket...');
 
   const nextSock = makeWASocket({
     version,
@@ -2333,7 +1791,7 @@ async function runStartBot() {
       } catch (err) {
         console.error('Presence update error:', err);
       }
-      setStatus('connected', 'WhatsApp device linked and active.');
+      setStatus('connected', MONGODB_URI ? 'Connected & session backed up to MongoDB.' : 'WhatsApp device linked and active.');
     }
 
     if (connection === 'close') {
@@ -2345,15 +1803,13 @@ async function runStartBot() {
       if (loggedOut) {
         latestQrDataUrl = null;
         io.emit('qr-code', null);
-        if (fs.existsSync(SESSION_DIR)) {
-          fs.rmSync(SESSION_DIR, { recursive: true, force: true });
-        }
-        setStatus('logged_out', 'Session logged out. Scan QR or request pairing code again.');
+        await clearSavedAuth();
+        setStatus('logged_out', 'Session logged out from phone. Scan QR or pair again.');
         scheduleReconnect(2500);
         return;
       }
 
-      setStatus('reconnecting', `Disconnected (${statusCode || 'unknown'}). Reconnecting...`);
+      setStatus('reconnecting', `Disconnected (${statusCode || 'unknown'}). Auto-reconnecting...`);
       scheduleReconnect(2500);
     }
   });
@@ -2364,15 +1820,9 @@ async function runStartBot() {
       const mentions = event.participants;
       const tags = mentions.map((jid) => `@${jid.split('@')[0]}`).join(', ');
       if (event.action === 'add') {
-        await sendBotMessage(event.id, {
-          text: `👋 Welcome to the group, ${tags}!\n\n✨ *Hexa Web Solutions*`,
-          mentions
-        });
+        await sendBotMessage(event.id, { text: `👋 Welcome to the group, ${tags}!\n\n✨ *Hexa Web Solutions*`, mentions });
       } else if (event.action === 'remove') {
-        await sendBotMessage(event.id, {
-          text: `👋 Goodbye, ${tags}.\n\n✨ *Hexa Web Solutions*`,
-          mentions
-        });
+        await sendBotMessage(event.id, { text: `👋 Goodbye, ${tags}.\n\n✨ *Hexa Web Solutions*`, mentions });
       }
     } catch (err) {
       console.error('Group participant update error:', err);
@@ -2385,29 +1835,21 @@ async function runStartBot() {
       try {
         if (!msg?.message) continue;
 
-        // Auto-view WhatsApp statuses when enabled
         if (msg.key?.remoteJid === 'status@broadcast') {
           if (featureFlags.autostatus && !msg.key?.fromMe) {
-            try {
-              await nextSock.readMessages([msg.key]);
-            } catch (_) {}
+            try { await nextSock.readMessages([msg.key]); } catch (_) {}
           }
           continue;
         }
 
-        // Ignore outgoing messages sent by this bot so it cannot loop on its own replies
         if (msg.key?.fromMe && sentBotIds.has(msg.key.id)) continue;
 
         if (msg.message.protocolMessage) {
-          if (featureFlags.antidelete) {
-            await handleAntiDelete(msg);
-          }
+          if (featureFlags.antidelete) await handleAntiDelete(msg);
           continue;
         }
 
-        if (featureFlags.antidelete) {
-          cacheMessage(msg);
-        }
+        if (featureFlags.antidelete) cacheMessage(msg);
 
         const text = extractText(msg.message);
         if (text.startsWith(PREFIX)) {
@@ -2421,9 +1863,7 @@ async function runStartBot() {
 }
 
 async function startBot() {
-  if (startPromise) {
-    return startPromise;
-  }
+  if (startPromise) return startPromise;
 
   startPromise = (async () => {
     try {
@@ -2450,6 +1890,16 @@ io.on('connection', (socket) => {
   if (latestQrDataUrl) {
     socket.emit('qr-code', latestQrDataUrl);
   }
+
+  socket.on('restart-bot', async () => {
+    try {
+      await softRestartBot();
+    } catch (err) {
+      socket.emit('pairing-error', {
+        message: err?.message || 'Failed to restart bot.'
+      });
+    }
+  });
 
   socket.on('request-pairing', async (payload) => {
     try {
