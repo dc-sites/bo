@@ -7,8 +7,9 @@ const express = require('express');
 const { Server } = require('socket.io');
 const pino = require('pino');
 const QRCode = require('qrcode');
+const jsQR = require('jsqr');
 const sharp = require('sharp');
-const { PDFDocument } = require('pdf-lib');
+const { PDFDocument, StandardFonts, rgb } = require('pdf-lib');
 const ffmpeg = require('fluent-ffmpeg');
 const ffmpegPath = require('@ffmpeg-installer/ffmpeg').path;
 const { Boom } = require('@hapi/boom');
@@ -44,9 +45,34 @@ const TRANSLATE_API_URL =
   process.env.TRANSLATE_API_URL ||
   'https://api.mymemory.translated.net/get?q=Hello World!&langpair=en|it';
 const BOT_STARTED_AT = Date.now();
+const BOT_VERSION = '1.7.0';
 const PREFIX = '.';
 const MAX_CACHE_SIZE = 250;
 const MAX_SENT_IDS = 600;
+const MAX_LOG_LINES = 40;
+
+// In-memory ring buffer for .logs
+const recentLogs = [];
+function pushLog(level, args) {
+  const line = `[${new Date().toISOString()}] [${level}] ${args
+    .map((a) => (typeof a === 'string' ? a : a?.stack || a?.message || JSON.stringify(a)))
+    .join(' ')}`;
+  recentLogs.push(line);
+  if (recentLogs.length > MAX_LOG_LINES) {
+    recentLogs.shift();
+  }
+}
+
+const origLog = console.log.bind(console);
+const origErr = console.error.bind(console);
+console.log = (...args) => {
+  pushLog('INFO', args);
+  origLog(...args);
+};
+console.error = (...args) => {
+  pushLog('ERROR', args);
+  origErr(...args);
+};
 
 app.use(express.json());
 
@@ -57,6 +83,7 @@ app.get('/', (req, res) => {
 app.get('/health', (req, res) => {
   res.status(200).json({
     ok: true,
+    version: BOT_VERSION,
     botStatus,
     botMode,
     uptimeSec: Math.floor((Date.now() - BOT_STARTED_AT) / 1000),
@@ -80,9 +107,13 @@ let stickerMeta = {
 const featureFlags = {
   commands: true,
   antidelete: true,
+  autostatus: false,
   welcome: true,
   sticker: true,
   toimg: true,
+  tovideo: true,
+  videonote: true,
+  viewonce: true,
   calc: true,
   song: true,
   mp3: true,
@@ -92,14 +123,19 @@ const featureFlags = {
   hash: true,
   crop: true,
   img2pdf: true,
+  invoice: true,
   weather: true,
+  worldclock: true,
   wiki: true,
+  ytinfo: true,
+  pomodoro: true,
   stats: true,
   clearcache: true,
   unit: true,
   fancy: true,
   translate: true,
   qr: true,
+  qrread: true,
   tagall: true,
   groupcontrol: true
 };
@@ -109,6 +145,9 @@ const messageCache = new Map();
 
 // Tracks outgoing bot message IDs so fromMe commands do not trigger reply loops
 const sentBotIds = new Set();
+
+// Active Pomodoro timers keyed by `${chatId}:${senderJid}`
+const activePomodoros = new Map();
 
 function getCacheKey(chatId, msgId) {
   return `${chatId || 'unknown'}:${msgId || ''}`;
@@ -252,13 +291,32 @@ async function resetSession() {
   await startBot();
 }
 
+function unwrapInnerMessage(message) {
+  if (!message) return null;
+  if (message.ephemeralMessage?.message) {
+    return unwrapInnerMessage(message.ephemeralMessage.message);
+  }
+  if (message.viewOnceMessage?.message) {
+    return unwrapInnerMessage(message.viewOnceMessage.message);
+  }
+  if (message.viewOnceMessageV2?.message) {
+    return unwrapInnerMessage(message.viewOnceMessageV2.message);
+  }
+  if (message.viewOnceMessageV2Extension?.message) {
+    return unwrapInnerMessage(message.viewOnceMessageV2Extension.message);
+  }
+  return message;
+}
+
 function extractText(message) {
-  if (!message) return '';
+  const inner = unwrapInnerMessage(message);
+  if (!inner) return '';
   return (
-    message.conversation ||
-    message.extendedTextMessage?.text ||
-    message.imageMessage?.caption ||
-    message.videoMessage?.caption ||
+    inner.conversation ||
+    inner.extendedTextMessage?.text ||
+    inner.imageMessage?.caption ||
+    inner.videoMessage?.caption ||
+    inner.ptvMessage?.caption ||
     ''
   ).trim();
 }
@@ -300,6 +358,48 @@ async function buildStickerBuffer(imgBuffer) {
 
 async function stickerToPngBuffer(stickerBuffer) {
   return await sharp(stickerBuffer, { animated: false }).png().toBuffer();
+}
+
+async function decodeQrFromImageBuffer(imgBuffer) {
+  const { data, info } = await sharp(imgBuffer)
+    .ensureAlpha()
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+
+  const clamped = new Uint8ClampedArray(data.buffer, data.byteOffset, data.byteLength);
+  const decoded = jsQR(clamped, info.width, info.height);
+  if (!decoded || !decoded.data) {
+    throw new Error('No readable QR code found in that image.');
+  }
+  return decoded.data;
+}
+
+async function webpOrVideoToMp4Buffer(inputBuffer, ext = 'webp') {
+  const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const inPath = path.join(os.tmpdir(), `hexa-vid-in-${stamp}.${ext}`);
+  const outPath = path.join(os.tmpdir(), `hexa-vid-out-${stamp}.mp4`);
+
+  await fs.promises.writeFile(inPath, inputBuffer);
+
+  try {
+    await new Promise((resolve, reject) => {
+      ffmpeg(inPath)
+        .outputOptions([
+          '-movflags faststart',
+          '-pix_fmt yuv420p',
+          '-vf scale=trunc(iw/2)*2:trunc(ih/2)*2'
+        ])
+        .videoCodec('libx264')
+        .format('mp4')
+        .on('end', resolve)
+        .on('error', reject)
+        .save(outPath);
+    });
+    return await fs.promises.readFile(outPath);
+  } finally {
+    await fs.promises.unlink(inPath).catch(() => {});
+    await fs.promises.unlink(outPath).catch(() => {});
+  }
 }
 
 function parseAspectRatio(ratioStr) {
@@ -348,6 +448,57 @@ async function imageBufferToPdfBuffer(imgBuffer) {
   const { width, height } = embedded.scale(1);
   const page = pdfDoc.addPage([width, height]);
   page.drawImage(embedded, { x: 0, y: 0, width, height });
+  const bytes = await pdfDoc.save();
+  return Buffer.from(bytes);
+}
+
+async function buildInvoicePdfBuffer({ client, item, amount, invoiceNo }) {
+  const pdfDoc = await PDFDocument.create();
+  const page = pdfDoc.addPage([595, 842]); // A4
+  const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+  const fontRegular = await pdfDoc.embedFont(StandardFonts.Helvetica);
+
+  const dark = rgb(0.08, 0.12, 0.18);
+  const muted = rgb(0.4, 0.45, 0.52);
+  const accent = rgb(0.09, 0.64, 0.29);
+
+  page.drawRectangle({ x: 0, y: 740, width: 595, height: 102, color: dark });
+  page.drawText('INVOICE', { x: 48, y: 785, size: 28, font: fontBold, color: rgb(1, 1, 1) });
+  page.drawText('Hexa Web Solutions', { x: 48, y: 762, size: 12, font: fontRegular, color: rgb(0.82, 0.87, 0.93) });
+
+  const dateStr = new Date().toISOString().slice(0, 10);
+  page.drawText(`Invoice #: ${invoiceNo}`, { x: 390, y: 790, size: 11, font: fontBold, color: rgb(1, 1, 1) });
+  page.drawText(`Date: ${dateStr}`, { x: 390, y: 772, size: 11, font: fontRegular, color: rgb(0.82, 0.87, 0.93) });
+
+  page.drawText('BILL TO', { x: 48, y: 695, size: 10, font: fontBold, color: muted });
+  page.drawText(client, { x: 48, y: 675, size: 16, font: fontBold, color: dark });
+
+  page.drawRectangle({ x: 48, y: 615, width: 499, height: 32, color: rgb(0.94, 0.96, 0.98) });
+  page.drawText('DESCRIPTION', { x: 62, y: 627, size: 10, font: fontBold, color: dark });
+  page.drawText('AMOUNT', { x: 455, y: 627, size: 10, font: fontBold, color: dark });
+
+  page.drawText(item, { x: 62, y: 585, size: 12, font: fontRegular, color: dark });
+  page.drawText(amount, { x: 455, y: 585, size: 12, font: fontBold, color: dark });
+
+  page.drawLine({
+    start: { x: 48, y: 555 },
+    end: { x: 547, y: 555 },
+    thickness: 1,
+    color: rgb(0.85, 0.88, 0.92)
+  });
+
+  page.drawText('TOTAL DUE:', { x: 340, y: 525, size: 13, font: fontBold, color: dark });
+  page.drawText(amount, { x: 455, y: 525, size: 15, font: fontBold, color: accent });
+
+  page.drawText('Thank you for your business!', { x: 48, y: 110, size: 11, font: fontBold, color: dark });
+  page.drawText('Generated by Hexa WhatsApp Bot • hexasolutions.online', {
+    x: 48,
+    y: 92,
+    size: 9,
+    font: fontRegular,
+    color: muted
+  });
+
   const bytes = await pdfDoc.save();
   return Buffer.from(bytes);
 }
@@ -435,10 +586,66 @@ async function fetchWeatherByCity(city) {
   };
 }
 
+async function fetchWorldClock(placeQuery) {
+  const query = String(placeQuery || '').trim() || 'Colombo';
+  let timeZone = query;
+  let label = query;
+
+  if (!query.includes('/') && query.toUpperCase() !== 'UTC' && query.toUpperCase() !== 'GMT') {
+    const geoUrl = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(query)}&count=1&language=en&format=json`;
+    const geoRes = await fetch(geoUrl);
+    if (!geoRes.ok) throw new Error('Location lookup failed.');
+    const geoData = await geoRes.json();
+    const place = geoData?.results?.[0];
+    if (!place || !place.timezone) {
+      throw new Error(`Location or timezone not found for "${query}".`);
+    }
+    timeZone = place.timezone;
+    label = [place.name, place.country].filter(Boolean).join(', ');
+  }
+
+  const now = new Date();
+  const formatted = new Intl.DateTimeFormat('en-GB', {
+    timeZone,
+    weekday: 'short',
+    year: 'numeric',
+    month: 'short',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: true
+  }).format(now);
+
+  return { label, timeZone, formatted };
+}
+
+async function fetchYoutubeInfo(ytUrl) {
+  const cleanUrl = String(ytUrl || '').trim();
+  if (!/^https?:\/\/(www\.)?(youtube\.com|youtu\.be)\//i.test(cleanUrl)) {
+    throw new Error('Please provide a valid YouTube video URL.');
+  }
+
+  const endpoint = `https://www.youtube.com/oembed?url=${encodeURIComponent(cleanUrl)}&format=json`;
+  const res = await fetch(endpoint);
+  if (!res.ok) {
+    throw new Error(`Could not fetch YouTube info (status ${res.status}).`);
+  }
+
+  const data = await res.json();
+  return {
+    title: data.title || 'Unknown Title',
+    author: data.author_name || 'Unknown Channel',
+    authorUrl: data.author_url || '',
+    thumbnailUrl: data.thumbnail_url || '',
+    videoUrl: cleanUrl
+  };
+}
+
 async function fetchWikiSummary(topic) {
   const url = `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(topic)}`;
   const res = await fetch(url, {
-    headers: { 'User-Agent': 'HexaWhatsAppBot/1.6 (Hexa Web Solutions)' }
+    headers: { 'User-Agent': 'HexaWhatsAppBot/1.7 (Hexa Web Solutions)' }
   });
   if (!res.ok) {
     throw new Error(`Wikipedia summary not found for "${topic}".`);
@@ -743,12 +950,16 @@ function buildMenuMessage() {
     '⚡ *HEXA WHATSAPP BOT* ⚡',
     `${modeIcon} *Access Mode:* ${botMode.toUpperCase()}`,
     `🛡️ *Anti-Delete:* ${featureFlags.antidelete ? 'ON (DM & Groups)' : 'OFF'}`,
+    `👁️ *Auto-Status:* ${featureFlags.autostatus ? 'ON' : 'OFF'}`,
     `🏷️ *Sticker Pack:* ${stickerMeta.pack} | ${stickerMeta.author}`,
     '',
-    '📌 *General & Text Commands*',
+    '📌 *General, Study & Web Commands*',
     `• 📜 *${PREFIX}menu* — Display command menu`,
+    `• ℹ️ *${PREFIX}about* — About Hexa WhatsApp Bot`,
     `• 🏓 *${PREFIX}ping* — Check bot speed & latency`,
     `• 📊 *${PREFIX}stats* — Bot runtime, cache & toggles`,
+    `• ⏱️ *${PREFIX}pomodoro <min> [task]* — Focus timer (or *stop*)`,
+    `• 🕒 *${PREFIX}time <city/tz>* — World clock lookup`,
     `• 🔢 *${PREFIX}count <text>* — Count chars, words & lines`,
     `• 🎲 *${PREFIX}uuid* — Generate a UUID`,
     `• 🔐 *${PREFIX}hash <text>* — Generate SHA-256 hash`,
@@ -759,13 +970,20 @@ function buildMenuMessage() {
     `• 🧮 *${PREFIX}calc <expr>* — Calculate math expression`,
     `• 🌤️ *${PREFIX}weather <city>* — Current city weather`,
     `• 📚 *${PREFIX}wiki <topic>* — Wikipedia summary`,
+    `• ▶️ *${PREFIX}ytinfo <youtube-url>* — YouTube video info`,
     `• 🔳 *${PREFIX}qr <text/url>* — Generate a QR code`,
+    `• 🔍 *${PREFIX}qrread* — Decode QR from replied image`,
     '',
-    '🎨 *Media & Conversion Commands*',
+    '🎨 *Media, Status & PDF Commands*',
     `• 🖼️ *${PREFIX}s* — Convert image to sticker`,
     `• 📸 *${PREFIX}toimg* — Convert replied sticker to image`,
+    `• 🎞️ *${PREFIX}gif* / *${PREFIX}tovideo* — Sticker/video to MP4`,
+    `• ⭕ *${PREFIX}tovid* — Video note (round) to MP4 video`,
+    `• 👁️‍🗨️ *${PREFIX}vv* / *${PREFIX}viewonce* — Save replied view-once`,
+    `• 📥 *${PREFIX}readstatus* — Save replied status media`,
     `• ✂️ *${PREFIX}crop <ratio>* — Crop image (e.g. 1:1, 16:9)`,
     `• 📄 *${PREFIX}img2pdf* — Convert image to PDF file`,
+    `• 🧾 *${PREFIX}invoice <client>|<item>|<amount>* — PDF invoice`,
     `• 🎵 *${PREFIX}mp3* — Convert replied video/audio to MP3`,
     `• 🎶 *${PREFIX}song <query>* — Download song audio`,
     '',
@@ -776,9 +994,12 @@ function buildMenuMessage() {
     '',
     '⚙️ *Owner Controls*',
     `• 🔄 *${PREFIX}mode public|private* — Switch bot mode`,
+    `• 👁️ *${PREFIX}autostatus on|off* — Auto-view statuses`,
     `• 🎛️ *${PREFIX}feature [name on|off]* — Toggle features`,
     `• 🏷️ *${PREFIX}stickerpack <pack>|<author>* — Set sticker pack info`,
     `• 🧹 *${PREFIX}clearcache* — Clear message & ID cache`,
+    `• 📋 *${PREFIX}logs* — View recent runtime logs`,
+    `• 🔁 *${PREFIX}restart* — Restart bot process`,
     '',
     '━━━━━━━━━━━━━━━━━━━━',
     '*👨‍💻 Developed by Dilakshana Rathnayake*',
@@ -915,14 +1136,20 @@ async function handleStickerPackCommand(msg, chatId, argText) {
   );
 }
 
+function getQuotedMessage(msg) {
+  const rawQuoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+  return unwrapInnerMessage(rawQuoted);
+}
+
 function getTargetImageMessage(msg) {
-  const quotedImg = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage?.imageMessage;
-  const directImg = msg.message?.imageMessage;
-  return quotedImg || directImg || null;
+  const quoted = getQuotedMessage(msg);
+  const direct = unwrapInnerMessage(msg.message);
+  return quoted?.imageMessage || direct?.imageMessage || null;
 }
 
 async function handleCommand(msg, text) {
   const chatId = msg.key.remoteJid;
+  const senderJid = msg.key.participant || chatId;
   const isGroup = chatId.endsWith('@g.us');
   const isOwner = Boolean(msg.key?.fromMe);
   const rawArgs = text.slice(PREFIX.length).trim().split(/\s+/);
@@ -941,6 +1168,57 @@ async function handleCommand(msg, text) {
 
   if (cmd === 'stickerpack' || cmd === 'pack') {
     await handleStickerPackCommand(msg, chatId, argText);
+    return;
+  }
+
+  if (cmd === 'autostatus') {
+    if (!isOwner) {
+      await sendBotMessage(chatId, { text: '🔒 Only the bot owner can toggle *autostatus*.' }, { quoted: msg });
+      return;
+    }
+    const mode = argText.toLowerCase();
+    if (mode !== 'on' && mode !== 'off') {
+      await sendBotMessage(
+        chatId,
+        {
+          text: `👁️ Auto-Status View is currently *${featureFlags.autostatus ? 'ON' : 'OFF'}*.\nUsage: *${PREFIX}autostatus on* or *${PREFIX}autostatus off*`
+        },
+        { quoted: msg }
+      );
+      return;
+    }
+    featureFlags.autostatus = mode === 'on';
+    await sendBotMessage(
+      chatId,
+      { text: `${featureFlags.autostatus ? '✅' : '⛔'} Auto-Status View is now *${featureFlags.autostatus ? 'ON' : 'OFF'}*.` },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  if (cmd === 'logs') {
+    if (!isOwner) {
+      await sendBotMessage(chatId, { text: '🔒 Only the bot owner can view runtime logs.' }, { quoted: msg });
+      return;
+    }
+    const dump = recentLogs.slice(-20).join('\n') || 'No logs recorded yet.';
+    await sendBotMessage(
+      chatId,
+      { text: `📋 *RECENT BOT LOGS*\n\n\`\`\`\n${dump.slice(-3200)}\n\`\`\`` },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  if (cmd === 'restart') {
+    if (!isOwner) {
+      await sendBotMessage(chatId, { text: '🔒 Only the bot owner can restart the bot.' }, { quoted: msg });
+      return;
+    }
+    await sendBotMessage(chatId, { text: '🔁 Restarting Hexa WhatsApp Bot...' }, { quoted: msg });
+    setTimeout(() => {
+      process.exit(0);
+    }, 1000);
     return;
   }
 
@@ -977,6 +1255,30 @@ async function handleCommand(msg, text) {
     return;
   }
 
+  if (cmd === 'about') {
+    const rssMb = (process.memoryUsage().rss / 1024 / 1024).toFixed(1);
+    await sendBotMessage(
+      chatId,
+      {
+        text: [
+          '⚡ *ABOUT HEXA WHATSAPP BOT* ⚡',
+          '',
+          `• *Version:* v${BOT_VERSION}`,
+          `• *Mode:* ${botMode.toUpperCase()}`,
+          `• *Uptime:* ${formatDuration(Date.now() - BOT_STARTED_AT)}`,
+          `• *Memory Usage:* ${rssMb} MB`,
+          '• *Engine:* Node.js + Express + Socket.IO + Baileys',
+          '',
+          '*👨‍💻 Developer:* Dilakshana Rathnayake',
+          '*🏢 Organization:* Hexa Web Solutions 🇱🇰',
+          '*🌐 Website:* https://hexasolutions.online'
+        ].join('\n')
+      },
+      { quoted: msg }
+    );
+    return;
+  }
+
   if (cmd === 'ping') {
     const start = Date.now();
     await sendBotMessage(chatId, { text: '🏓 *Pong!*' }, { quoted: msg });
@@ -1000,6 +1302,7 @@ async function handleCommand(msg, text) {
       {
         text: [
           '📊 *HEXA BOT STATS*',
+          `• *Version:* v${BOT_VERSION}`,
           `• *Mode:* ${botMode.toUpperCase()}`,
           `• *Uptime:* ${formatDuration(Date.now() - BOT_STARTED_AT)}`,
           `• *Memory (RSS):* ${rssMb} MB`,
@@ -1011,6 +1314,140 @@ async function handleCommand(msg, text) {
       },
       { quoted: msg }
     );
+    return;
+  }
+
+  if (cmd === 'pomodoro') {
+    if (!featureFlags.pomodoro) {
+      await sendBotMessage(chatId, { text: '⛔ Pomodoro timer is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
+    const timerKey = `${chatId}:${senderJid}`;
+    if (argText.toLowerCase() === 'stop' || argText.toLowerCase() === 'cancel') {
+      const existing = activePomodoros.get(timerKey);
+      if (!existing) {
+        await sendBotMessage(chatId, { text: '⏱️ You have no active Pomodoro timer in this chat.' }, { quoted: msg });
+        return;
+      }
+      clearTimeout(existing.timer);
+      activePomodoros.delete(timerKey);
+      await sendBotMessage(chatId, { text: '🛑 Pomodoro timer cancelled.' }, { quoted: msg });
+      return;
+    }
+
+    const parts = argText.split(/\s+/).filter(Boolean);
+    const mins = parts.length ? Number(parts[0]) : 25;
+    const label = parts.slice(1).join(' ') || 'Focus Session';
+
+    if (!Number.isFinite(mins) || mins < 1 || mins > 180) {
+      await sendBotMessage(
+        chatId,
+        { text: `⏱️ Usage: *${PREFIX}pomodoro <1-180 minutes> [task]* or *${PREFIX}pomodoro stop*` },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    if (activePomodoros.has(timerKey)) {
+      clearTimeout(activePomodoros.get(timerKey).timer);
+    }
+
+    const userTag = `@${senderJid.split('@')[0]}`;
+    const timer = setTimeout(async () => {
+      activePomodoros.delete(timerKey);
+      try {
+        await sendBotMessage(chatId, {
+          text: `⏰ *POMODORO COMPLETE!*\n👤 ${userTag}\n📌 *Task:* ${label} (${mins} min)\n\nTake a short 5-minute break! ✨`,
+          mentions: [senderJid]
+        });
+      } catch (err) {
+        console.error('Pomodoro notification error:', err);
+      }
+    }, Math.round(mins * 60 * 1000));
+
+    activePomodoros.set(timerKey, { timer, label, mins });
+    await sendBotMessage(
+      chatId,
+      {
+        text: `⏱️ *Pomodoro Started!*\n• *Duration:* ${mins} minutes\n• *Task:* ${label}\n• *Cancel:* *${PREFIX}pomodoro stop*`
+      },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  if (cmd === 'time' || cmd === 'worldclock') {
+    if (!featureFlags.worldclock) {
+      await sendBotMessage(chatId, { text: '⛔ World clock is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
+    try {
+      const info = await fetchWorldClock(argText || 'Colombo');
+      await sendBotMessage(
+        chatId,
+        {
+          text: [
+            `🕒 *WORLD CLOCK — ${info.label}*`,
+            `• *Local Time:* ${info.formatted}`,
+            `• *Timezone:* ${info.timeZone}`,
+            '',
+            '✨ *Hexa Web Solutions*'
+          ].join('\n')
+        },
+        { quoted: msg }
+      );
+    } catch (err) {
+      await sendBotMessage(
+        chatId,
+        { text: `⚠️ ${err?.message || 'Could not fetch time.'}` },
+        { quoted: msg }
+      );
+    }
+    return;
+  }
+
+  if (cmd === 'ytinfo' || cmd === 'yt') {
+    if (!featureFlags.ytinfo) {
+      await sendBotMessage(chatId, { text: '⛔ YouTube info command is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
+    if (!argText) {
+      await sendBotMessage(
+        chatId,
+        { text: `▶️ Usage: *${PREFIX}ytinfo <youtube-url>*` },
+        { quoted: msg }
+      );
+      return;
+    }
+    try {
+      const info = await fetchYoutubeInfo(argText);
+      const caption = [
+        `▶️ *${info.title}*`,
+        `• *Channel:* ${info.author}`,
+        info.authorUrl ? `• *Channel URL:* ${info.authorUrl}` : null,
+        `• *Video URL:* ${info.videoUrl}`,
+        '',
+        '✨ *Hexa Web Solutions*'
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      if (info.thumbnailUrl) {
+        const thumbRes = await fetch(info.thumbnailUrl);
+        if (thumbRes.ok) {
+          const thumbBuf = Buffer.from(await thumbRes.arrayBuffer());
+          await sendBotMessage(chatId, { image: thumbBuf, caption }, { quoted: msg });
+          return;
+        }
+      }
+      await sendBotMessage(chatId, { text: caption }, { quoted: msg });
+    } catch (err) {
+      await sendBotMessage(
+        chatId,
+        { text: `⚠️ ${err?.message || 'YouTube lookup failed.'}` },
+        { quoted: msg }
+      );
+    }
     return;
   }
 
@@ -1252,6 +1689,44 @@ async function handleCommand(msg, text) {
     return;
   }
 
+  if (cmd === 'invoice') {
+    if (!featureFlags.invoice) {
+      await sendBotMessage(chatId, { text: '⛔ Invoice generator is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
+    const parts = argText.split('|').map((s) => s.trim());
+    if (parts.length < 3 || !parts[0] || !parts[1] || !parts[2]) {
+      await sendBotMessage(
+        chatId,
+        { text: `🧾 Usage: *${PREFIX}invoice <Client Name> | <Service/Item> | <Amount>*\nExample: *${PREFIX}invoice John Doe | Website Design | $250*` },
+        { quoted: msg }
+      );
+      return;
+    }
+    try {
+      const invoiceNo = `INV-${Date.now().toString().slice(-6)}`;
+      const pdfBuf = await buildInvoicePdfBuffer({
+        client: parts[0],
+        item: parts[1],
+        amount: parts[2],
+        invoiceNo
+      });
+      await sendBotMessage(
+        chatId,
+        {
+          document: pdfBuf,
+          mimetype: 'application/pdf',
+          fileName: `${invoiceNo}.pdf`,
+          caption: `🧾 *Invoice ${invoiceNo}* for *${parts[0]}*\n\n✨ *Hexa Web Solutions*`
+        },
+        { quoted: msg }
+      );
+    } catch (err) {
+      await sendBotMessage(chatId, { text: `⚠️ ${err?.message || 'Invoice generation failed.'}` }, { quoted: msg });
+    }
+    return;
+  }
+
   if (cmd === 'calc' || cmd === 'math') {
     if (!featureFlags.calc) {
       await sendBotMessage(chatId, { text: '⛔ Calc command is currently *OFF*.' }, { quoted: msg });
@@ -1310,14 +1785,15 @@ async function handleCommand(msg, text) {
       return;
     }
 
-    const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
-    const videoMsg = quoted?.videoMessage || msg.message?.videoMessage;
-    const audioMsg = quoted?.audioMessage || msg.message?.audioMessage;
+    const quoted = getQuotedMessage(msg);
+    const direct = unwrapInnerMessage(msg.message);
+    const videoMsg = quoted?.videoMessage || quoted?.ptvMessage || direct?.videoMessage || direct?.ptvMessage;
+    const audioMsg = quoted?.audioMessage || direct?.audioMessage;
 
     if (!videoMsg && !audioMsg) {
       await sendBotMessage(
         chatId,
-        { text: `🎵 Reply to a video, voice note, or audio file with *${PREFIX}mp3*.` },
+        { text: `🎵 Reply to a video, video note, voice note, or audio file with *${PREFIX}mp3*.` },
         { quoted: msg }
       );
       return;
@@ -1386,7 +1862,7 @@ async function handleCommand(msg, text) {
       await sendBotMessage(chatId, { text: '⛔ QR command is currently *OFF*.' }, { quoted: msg });
       return;
     }
-    const payload = argText || 'https://hexa.example.com';
+    const payload = argText || 'https://hexasolutions.online';
     const qrBuffer = await QRCode.toBuffer(payload, { width: 512, margin: 2 });
     await sendBotMessage(
       chatId,
@@ -1396,6 +1872,38 @@ async function handleCommand(msg, text) {
       },
       { quoted: msg }
     );
+    return;
+  }
+
+  if (cmd === 'qrread' || cmd === 'decodeqr') {
+    if (!featureFlags.qrread) {
+      await sendBotMessage(chatId, { text: '⛔ QR reader is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
+    const targetImg = getTargetImageMessage(msg);
+    if (!targetImg) {
+      await sendBotMessage(
+        chatId,
+        { text: `🔍 Reply to a QR code image with *${PREFIX}qrread* to decode it.` },
+        { quoted: msg }
+      );
+      return;
+    }
+    try {
+      const imgBuf = await mediaToBuffer(targetImg, 'image');
+      const decodedText = await decodeQrFromImageBuffer(imgBuf);
+      await sendBotMessage(
+        chatId,
+        { text: `🔍 *QR Code Decoded:*\n${decodedText}\n\n✨ *Hexa Web Solutions*` },
+        { quoted: msg }
+      );
+    } catch (err) {
+      await sendBotMessage(
+        chatId,
+        { text: `⚠️ ${err?.message || 'Could not read QR code.'}` },
+        { quoted: msg }
+      );
+    }
     return;
   }
 
@@ -1426,9 +1934,9 @@ async function handleCommand(msg, text) {
       await sendBotMessage(chatId, { text: '⛔ Toimg command is currently *OFF*.' }, { quoted: msg });
       return;
     }
-    const quotedSticker = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage?.stickerMessage;
-    const directSticker = msg.message?.stickerMessage;
-    const targetSticker = quotedSticker || directSticker;
+    const quoted = getQuotedMessage(msg);
+    const direct = unwrapInnerMessage(msg.message);
+    const targetSticker = quoted?.stickerMessage || direct?.stickerMessage;
 
     if (!targetSticker) {
       await sendBotMessage(
@@ -1449,6 +1957,229 @@ async function handleCommand(msg, text) {
       },
       { quoted: msg }
     );
+    return;
+  }
+
+  if (cmd === 'gif' || cmd === 'tovideo') {
+    if (!featureFlags.tovideo) {
+      await sendBotMessage(chatId, { text: '⛔ GIF/Video converter is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
+    const quoted = getQuotedMessage(msg);
+    const direct = unwrapInnerMessage(msg.message);
+    const targetSticker = quoted?.stickerMessage || direct?.stickerMessage;
+    const targetVideo = quoted?.videoMessage || direct?.videoMessage;
+
+    if (!targetSticker && !targetVideo) {
+      await sendBotMessage(
+        chatId,
+        { text: `🎞️ Reply to a sticker or video with *${PREFIX}gif* or *${PREFIX}tovideo*.` },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    try {
+      if (targetVideo) {
+        const vidBuf = await mediaToBuffer(targetVideo, 'video');
+        await sendBotMessage(
+          chatId,
+          {
+            video: vidBuf,
+            gifPlayback: true,
+            caption: '🎞️ *Converted to GIF Playback*\n\n✨ *Hexa Web Solutions*'
+          },
+          { quoted: msg }
+        );
+        return;
+      }
+
+      const stickerBuf = await mediaToBuffer(targetSticker, 'sticker');
+      const mp4Buf = await webpOrVideoToMp4Buffer(stickerBuf, 'webp');
+      await sendBotMessage(
+        chatId,
+        {
+          video: mp4Buf,
+          gifPlayback: true,
+          caption: '🎞️ *Sticker Converted to Video/GIF*\n\n✨ *Hexa Web Solutions*'
+        },
+        { quoted: msg }
+      );
+    } catch (err) {
+      await sendBotMessage(
+        chatId,
+        { text: `⚠️ Conversion failed: ${err?.message || 'Try an animated sticker or short video.'}` },
+        { quoted: msg }
+      );
+    }
+    return;
+  }
+
+  if (cmd === 'tovid' || cmd === 'ptv2vid' || cmd === 'videonote') {
+    if (!featureFlags.videonote) {
+      await sendBotMessage(chatId, { text: '⛔ Video note converter is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
+    const quoted = getQuotedMessage(msg);
+    const direct = unwrapInnerMessage(msg.message);
+    const targetPtv = quoted?.ptvMessage || direct?.ptvMessage || quoted?.videoMessage;
+
+    if (!targetPtv) {
+      await sendBotMessage(
+        chatId,
+        { text: `⭕ Reply to a circular video note with *${PREFIX}tovid* to convert it to a normal video.` },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    try {
+      const videoBuf = await mediaToBuffer(targetPtv, 'video');
+      await sendBotMessage(
+        chatId,
+        {
+          video: videoBuf,
+          ptv: false,
+          caption: '🎥 *Video Note Converted to Standard Video*\n\n✨ *Hexa Web Solutions*'
+        },
+        { quoted: msg }
+      );
+    } catch (err) {
+      await sendBotMessage(
+        chatId,
+        { text: `⚠️ Could not convert video note: ${err?.message || 'Unknown error'}` },
+        { quoted: msg }
+      );
+    }
+    return;
+  }
+
+  if (cmd === 'vv' || cmd === 'viewonce') {
+    if (!featureFlags.viewonce) {
+      await sendBotMessage(chatId, { text: '⛔ View-once saver is currently *OFF*.' }, { quoted: msg });
+      return;
+    }
+    const rawQuoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+    const innerQuoted = unwrapInnerMessage(rawQuoted);
+
+    if (!innerQuoted) {
+      await sendBotMessage(
+        chatId,
+        { text: `👁️‍🗨️ Reply to a view-once photo, video, or voice message with *${PREFIX}vv*.` },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    try {
+      if (innerQuoted.imageMessage) {
+        const buf = await mediaToBuffer(innerQuoted.imageMessage, 'image');
+        const cap = innerQuoted.imageMessage.caption || '';
+        await sendBotMessage(
+          chatId,
+          {
+            image: buf,
+            caption: `👁️‍🗨️ *View-Once Saved*${cap ? `\n${cap}` : ''}\n\n✨ *Hexa Web Solutions*`
+          },
+          { quoted: msg }
+        );
+        return;
+      }
+
+      if (innerQuoted.videoMessage || innerQuoted.ptvMessage) {
+        const vidObj = innerQuoted.videoMessage || innerQuoted.ptvMessage;
+        const buf = await mediaToBuffer(vidObj, 'video');
+        const cap = vidObj.caption || '';
+        await sendBotMessage(
+          chatId,
+          {
+            video: buf,
+            caption: `👁️‍🗨️ *View-Once Saved*${cap ? `\n${cap}` : ''}\n\n✨ *Hexa Web Solutions*`
+          },
+          { quoted: msg }
+        );
+        return;
+      }
+
+      if (innerQuoted.audioMessage) {
+        const buf = await mediaToBuffer(innerQuoted.audioMessage, 'audio');
+        await sendBotMessage(
+          chatId,
+          {
+            audio: buf,
+            mimetype: innerQuoted.audioMessage.mimetype || 'audio/mpeg',
+            ptt: false
+          },
+          { quoted: msg }
+        );
+        return;
+      }
+
+      await sendBotMessage(
+        chatId,
+        { text: '⚠️ Replied message does not contain supported view-once media.' },
+        { quoted: msg }
+      );
+    } catch (err) {
+      await sendBotMessage(
+        chatId,
+        { text: `⚠️ Could not save view-once media: ${err?.message || 'Unknown error'}` },
+        { quoted: msg }
+      );
+    }
+    return;
+  }
+
+  if (cmd === 'readstatus' || cmd === 'savestatus') {
+    const rawQuoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+    const innerQuoted = unwrapInnerMessage(rawQuoted);
+    if (!innerQuoted) {
+      await sendBotMessage(
+        chatId,
+        { text: `📥 Reply to a contact's WhatsApp status with *${PREFIX}readstatus* to save it.` },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    try {
+      if (innerQuoted.imageMessage) {
+        const buf = await mediaToBuffer(innerQuoted.imageMessage, 'image');
+        await sendBotMessage(
+          chatId,
+          {
+            image: buf,
+            caption: `📥 *Saved Status*\n${innerQuoted.imageMessage.caption || ''}`.trim()
+          },
+          { quoted: msg }
+        );
+        return;
+      }
+      if (innerQuoted.videoMessage) {
+        const buf = await mediaToBuffer(innerQuoted.videoMessage, 'video');
+        await sendBotMessage(
+          chatId,
+          {
+            video: buf,
+            caption: `📥 *Saved Status*\n${innerQuoted.videoMessage.caption || ''}`.trim()
+          },
+          { quoted: msg }
+        );
+        return;
+      }
+      const statusText = extractText(innerQuoted);
+      if (statusText) {
+        await sendBotMessage(chatId, { text: `📥 *Saved Text Status:*\n\n${statusText}` }, { quoted: msg });
+        return;
+      }
+      await sendBotMessage(chatId, { text: '⚠️ Unsupported status type.' }, { quoted: msg });
+    } catch (err) {
+      await sendBotMessage(
+        chatId,
+        { text: `⚠️ Failed to save status: ${err?.message || 'Unknown error'}` },
+        { quoted: msg }
+      );
+    }
     return;
   }
 
@@ -1532,8 +2263,9 @@ async function handleAntiDelete(msg) {
     return;
   }
 
-  if (original.message.imageMessage) {
-    const buf = await mediaToBuffer(original.message.imageMessage, 'image');
+  const innerOrig = unwrapInnerMessage(original.message);
+  if (innerOrig?.imageMessage) {
+    const buf = await mediaToBuffer(innerOrig.imageMessage, 'image');
     await sendBotMessage(chatId, {
       image: buf,
       caption: [
@@ -1652,6 +2384,16 @@ async function runStartBot() {
     for (const msg of messages || []) {
       try {
         if (!msg?.message) continue;
+
+        // Auto-view WhatsApp statuses when enabled
+        if (msg.key?.remoteJid === 'status@broadcast') {
+          if (featureFlags.autostatus && !msg.key?.fromMe) {
+            try {
+              await nextSock.readMessages([msg.key]);
+            } catch (_) {}
+          }
+          continue;
+        }
 
         // Ignore outgoing messages sent by this bot so it cannot loop on its own replies
         if (msg.key?.fromMe && sentBotIds.has(msg.key.id)) continue;
