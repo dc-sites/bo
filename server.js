@@ -1749,5 +1749,3 @@ server.listen(PORT, () => {
   console.log(`Hexa WhatsApp Bot running on port ${PORT}`);
   startBot().catch((err) => console.error('Initial startBot error:', err));
 });
-```[cite: 2, 3]
-Remember that even with this updated `server.js`, Render's free tier will still spin down after 15 minutes of inactivity and wipe local `sessions/` files on restarts or redeployments unless you pair it with an external session store and an always-on host[cite: 3].
