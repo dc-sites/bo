@@ -40,11 +40,13 @@ const io = new Server(server);
 const PORT = process.env.PORT || 3000;
 const SESSION_DIR = path.join(__dirname, 'sessions');
 const SONG_API_URL = process.env.SONG_API_URL || '';
-const TRANSLATE_API_URL = process.env.TRANSLATE_API_URL || 'https://api.mymemory.translated.net/get?q=Hello World!&langpair=en|it';
+const TRANSLATE_API_URL =
+  process.env.TRANSLATE_API_URL ||
+  'https://api.mymemory.translated.net/get?q=Hello World!&langpair=en|it';
 const BOT_STARTED_AT = Date.now();
 const PREFIX = '.';
-const MAX_CACHE_SIZE = 800;
-const MAX_SENT_IDS = 1200;
+const MAX_CACHE_SIZE = 250;
+const MAX_SENT_IDS = 600;
 
 app.use(express.json());
 
@@ -52,11 +54,21 @@ app.get('/', (req, res) => {
   res.sendFile(path.join(__dirname, 'index.html'));
 });
 
+app.get('/health', (req, res) => {
+  res.status(200).json({
+    ok: true,
+    botStatus,
+    botMode,
+    uptimeSec: Math.floor((Date.now() - BOT_STARTED_AT) / 1000),
+    cachedMessages: messageCache.size
+  });
+});
+
 let sock = null;
 let botStatus = 'disconnected';
 let latestQrDataUrl = null;
-let isStarting = false;
-
+let startPromise = null;
+let reconnectTimer = null;
 
 let botMode = 'public';
 
@@ -170,6 +182,14 @@ async function waitForSocketOpen(timeoutMs = 12000) {
   return false;
 }
 
+function scheduleReconnect(delayMs = 2500) {
+  if (reconnectTimer) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    startBot().catch((err) => console.error('Reconnect error:', err));
+  }, delayMs);
+}
+
 async function requestPairingSafe(rawNumber, retries = 3) {
   const cleanNumber = String(rawNumber || '').replace(/\D/g, '');
   if (!cleanNumber) {
@@ -211,6 +231,10 @@ async function requestPairingSafe(rawNumber, retries = 3) {
 }
 
 async function resetSession() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
   if (sock) {
     try {
       sock.ev.removeAllListeners();
@@ -464,7 +488,6 @@ function convertUnit(rawInput) {
   if (!Number.isFinite(val)) throw new Error('Invalid numeric value.');
   if (from === to) return val;
 
-  // Temperature
   const tempUnits = new Set(['c', 'f', 'k']);
   if (tempUnits.has(from) && tempUnits.has(to)) {
     let celsius;
@@ -477,7 +500,6 @@ function convertUnit(rawInput) {
     return Number((celsius + 273.15).toFixed(4));
   }
 
-  // Length (base: meters)
   const lengthToMeters = {
     mm: 0.001,
     cm: 0.01,
@@ -493,7 +515,6 @@ function convertUnit(rawInput) {
     return Number((meters / lengthToMeters[to]).toFixed(6));
   }
 
-  // Mass (base: grams)
   const massToGrams = {
     mg: 0.001,
     g: 1,
@@ -506,7 +527,6 @@ function convertUnit(rawInput) {
     return Number((grams / massToGrams[to]).toFixed(6));
   }
 
-  // Digital data (base: bytes)
   const dataToBytes = {
     b: 1,
     kb: 1024,
@@ -763,7 +783,7 @@ function buildMenuMessage() {
     '━━━━━━━━━━━━━━━━━━━━',
     '*👨‍💻 Developed by Dilakshana Rathnayake*',
     '_— HEXA WEB SOLUTIONS 🇱🇰_',
-'hexasolutions.online',
+    'hexasolutions.online'
   ].join('\n');
 }
 
@@ -1157,11 +1177,7 @@ async function handleCommand(msg, text) {
     }
     try {
       const info = await fetchWikiSummary(argText);
-      const lines = [
-        `📚 *${info.title}*`,
-        '',
-        info.extract
-      ];
+      const lines = [`📚 *${info.title}*`, '', info.extract];
       if (info.pageUrl) lines.push('', info.pageUrl);
       lines.push('', '✨ *Hexa Web Solutions*');
       await sendBotMessage(chatId, { text: lines.join('\n') }, { quoted: msg });
@@ -1532,130 +1548,154 @@ async function handleAntiDelete(msg) {
   }
 }
 
-async function startBot() {
-  if (isStarting) return;
-  isStarting = true;
+async function runStartBot() {
+  if (!fs.existsSync(SESSION_DIR)) {
+    fs.mkdirSync(SESSION_DIR, { recursive: true });
+  }
 
-  try {
-    if (!fs.existsSync(SESSION_DIR)) {
-      fs.mkdirSync(SESSION_DIR, { recursive: true });
+  if (sock) {
+    try {
+      sock.ev.removeAllListeners();
+      sock.end(undefined);
+    } catch (_) {}
+    sock = null;
+  }
+
+  const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
+  const { version } = await fetchLatestBaileysVersion();
+
+  setStatus('connecting', 'Initializing WhatsApp socket...');
+
+  const nextSock = makeWASocket({
+    version,
+    logger: pino({ level: 'silent' }),
+    auth: state,
+    printQRInTerminal: false,
+    markOnlineOnConnect: false,
+    browser: ['Ubuntu', 'Chrome', '20.0.04']
+  });
+
+  sock = nextSock;
+
+  nextSock.ev.on('creds.update', saveCreds);
+
+  nextSock.ev.on('connection.update', async (update) => {
+    if (sock !== nextSock) return;
+    const { connection, lastDisconnect, qr } = update;
+
+    if (qr) {
+      latestQrDataUrl = await QRCode.toDataURL(qr, { width: 280, margin: 2 });
+      setStatus('qr', 'Scan the QR code with WhatsApp Linked Devices.');
+      io.emit('qr-code', latestQrDataUrl);
     }
 
-    const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
-    const { version } = await fetchLatestBaileysVersion();
+    if (connection === 'connecting') {
+      setStatus('connecting', 'Connecting to WhatsApp...');
+    }
 
-    setStatus('connecting', 'Initializing WhatsApp socket...');
-
-    sock = makeWASocket({
-      version,
-      logger: pino({ level: 'silent' }),
-      auth: state,
-      printQRInTerminal: false,
-      markOnlineOnConnect: false,
-      browser: ['Ubuntu', 'Chrome', '20.0.04']
-    });
-
-    sock.ev.on('creds.update', saveCreds);
-
-    sock.ev.on('connection.update', async (update) => {
-      const { connection, lastDisconnect, qr } = update;
-
-      if (qr) {
-        latestQrDataUrl = await QRCode.toDataURL(qr, { width: 280, margin: 2 });
-        setStatus('qr', 'Scan the QR code with WhatsApp Linked Devices.');
-        io.emit('qr-code', latestQrDataUrl);
+    if (connection === 'open') {
+      latestQrDataUrl = null;
+      io.emit('qr-code', null);
+      try {
+        await nextSock.sendPresenceUpdate('unavailable');
+      } catch (err) {
+        console.error('Presence update error:', err);
       }
+      setStatus('connected', 'WhatsApp device linked and active.');
+    }
 
-      if (connection === 'connecting') {
-        setStatus('connecting', 'Connecting to WhatsApp...');
-      }
+    if (connection === 'close') {
+      const err = lastDisconnect?.error;
+      const statusCode =
+        err instanceof Boom ? err.output?.statusCode : err?.output?.statusCode;
+      const loggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
 
-      if (connection === 'open') {
+      if (loggedOut) {
         latestQrDataUrl = null;
         io.emit('qr-code', null);
-        try {
-          await sock.sendPresenceUpdate('unavailable');
-        } catch (err) {
-          console.error('Presence update error:', err);
+        if (fs.existsSync(SESSION_DIR)) {
+          fs.rmSync(SESSION_DIR, { recursive: true, force: true });
         }
-        setStatus('connected', 'WhatsApp device linked and active.');
+        setStatus('logged_out', 'Session logged out. Scan QR or request pairing code again.');
+        scheduleReconnect(2500);
+        return;
       }
 
-      if (connection === 'close') {
-        const err = lastDisconnect?.error;
-        const statusCode =
-          err instanceof Boom ? err.output?.statusCode : err?.output?.statusCode;
-        const loggedOut = statusCode === DisconnectReason.loggedOut;
+      setStatus('reconnecting', `Disconnected (${statusCode || 'unknown'}). Reconnecting...`);
+      scheduleReconnect(2500);
+    }
+  });
 
-        if (loggedOut) {
-          latestQrDataUrl = null;
-          setStatus('logged_out', 'Session logged out. Reset session or scan QR again.');
-          return;
-        }
-
-        setStatus('reconnecting', `Disconnected (${statusCode || 'unknown'}). Reconnecting...`);
-        await delay(2000);
-        isStarting = false;
-        startBot().catch((e) => console.error('Reconnect error:', e));
+  nextSock.ev.on('group-participants.update', async (event) => {
+    if (!featureFlags.welcome || !event?.id || !event?.participants?.length) return;
+    try {
+      const mentions = event.participants;
+      const tags = mentions.map((jid) => `@${jid.split('@')[0]}`).join(', ');
+      if (event.action === 'add') {
+        await sendBotMessage(event.id, {
+          text: `👋 Welcome to the group, ${tags}!\n\n✨ *Hexa Web Solutions*`,
+          mentions
+        });
+      } else if (event.action === 'remove') {
+        await sendBotMessage(event.id, {
+          text: `👋 Goodbye, ${tags}.\n\n✨ *Hexa Web Solutions*`,
+          mentions
+        });
       }
-    });
+    } catch (err) {
+      console.error('Group participant update error:', err);
+    }
+  });
 
-    sock.ev.on('group-participants.update', async (event) => {
-      if (!featureFlags.welcome || !event?.id || !event?.participants?.length) return;
+  nextSock.ev.on('messages.upsert', async ({ messages, type }) => {
+    if (type !== 'notify') return;
+    for (const msg of messages || []) {
       try {
-        const mentions = event.participants;
-        const tags = mentions.map((jid) => `@${jid.split('@')[0]}`).join(', ');
-        if (event.action === 'add') {
-          await sendBotMessage(event.id, {
-            text: `👋 Welcome to the group, ${tags}!\n\n✨ *Hexa Web Solutions*`,
-            mentions
-          });
-        } else if (event.action === 'remove') {
-          await sendBotMessage(event.id, {
-            text: `👋 Goodbye, ${tags}.\n\n✨ *Hexa Web Solutions*`,
-            mentions
-          });
+        if (!msg?.message) continue;
+
+        // Ignore outgoing messages sent by this bot so it cannot loop on its own replies
+        if (msg.key?.fromMe && sentBotIds.has(msg.key.id)) continue;
+
+        if (msg.message.protocolMessage) {
+          if (featureFlags.antidelete) {
+            await handleAntiDelete(msg);
+          }
+          continue;
+        }
+
+        if (featureFlags.antidelete) {
+          cacheMessage(msg);
+        }
+
+        const text = extractText(msg.message);
+        if (text.startsWith(PREFIX)) {
+          await handleCommand(msg, text);
         }
       } catch (err) {
-        console.error('Group participant update error:', err);
+        console.error('Message handler error:', err);
       }
-    });
+    }
+  });
+}
 
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
-      if (type !== 'notify') return;
-      for (const msg of messages || []) {
-        try {
-          if (!msg?.message) continue;
-
-          // Ignore outgoing messages sent by this bot so it cannot loop on its own replies
-          if (msg.key?.fromMe && sentBotIds.has(msg.key.id)) continue;
-
-          if (msg.message.protocolMessage) {
-            if (featureFlags.antidelete) {
-              await handleAntiDelete(msg);
-            }
-            continue;
-          }
-
-          if (featureFlags.antidelete) {
-            cacheMessage(msg);
-          }
-
-          const text = extractText(msg.message);
-          if (text.startsWith(PREFIX)) {
-            await handleCommand(msg, text);
-          }
-        } catch (err) {
-          console.error('Message handler error:', err);
-        }
-      }
-    });
-  } catch (err) {
-    console.error('Hexa Bot error:', err);
-    setStatus('error', err?.message || 'Failed to start bot.');
-  } finally {
-    isStarting = false;
+async function startBot() {
+  if (startPromise) {
+    return startPromise;
   }
+
+  startPromise = (async () => {
+    try {
+      await runStartBot();
+    } catch (err) {
+      console.error('Hexa Bot error:', err);
+      setStatus('error', err?.message || 'Failed to start bot.');
+      throw err;
+    } finally {
+      startPromise = null;
+    }
+  })();
+
+  return startPromise;
 }
 
 io.on('connection', (socket) => {
@@ -1709,3 +1749,6 @@ server.listen(PORT, () => {
   console.log(`Hexa WhatsApp Bot running on port ${PORT}`);
   startBot().catch((err) => console.error('Initial startBot error:', err));
 });
+```[cite: 2, 3]
+
+Remember that even with this updated `server.js`, Render's free tier will still spin down after 15 minutes of inactivity and wipe local `sessions/` files on restarts or redeployments unless you pair it with an external session store and an always-on host[cite: 3].
